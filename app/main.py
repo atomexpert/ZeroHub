@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import inspect
 import json
 import logging
 import mimetypes
@@ -15,6 +16,7 @@ import tempfile
 import time
 import urllib.parse
 import uuid
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,6 +44,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
 from . import (
+    agents_service,
     auth,
     brain_reader,
     certs,
@@ -49,11 +52,14 @@ from . import (
     codex_engine,
     config,
     database,
+    doc_generator,
     env_service,
     gdrive_service,
     git_service,
     host_service_manager,
     model_advisor_service,
+    native_live_audio,
+    openrouter_engine,
     openrouter_service,
     project_migrator,
     proxy_router,
@@ -64,9 +70,15 @@ from . import (
     tunnel,
     voice,
     workspace_mcp,
+    xray_subscriptions,
 )
 from .claude_engine import is_claude_code_model, stream_claude_turn
 from .codex_engine import is_codex_model, stream_codex_turn
+from .openrouter_engine import (
+    is_openrouter_model,
+    is_valid_openrouter_model_id,
+    stream_openrouter_turn,
+)
 from .agy_engine import (
     ACTIVE_RUNS as active_generations,
     AgyClientUnavailableError,
@@ -114,10 +126,54 @@ ACTIVE_TURN_TASKS: dict[str, asyncio.Task] = {}
 CHAT_TURN_QUEUES: dict[str, list[dict[str, Any]]] = {}
 CHAT_QUEUE_PAUSED: set[str] = set()
 _INFLIGHT_HQ_RETURN_UIDS: set[tuple[str, str]] = set()
+_RECENT_CLIENT_MSG_IDS: OrderedDict[tuple[str, str], float] = OrderedDict()
+_RECENT_CLIENT_MSG_ID_TTL_SEC: float = 600.0
+_RECENT_CLIENT_MSG_ID_MAX_ITEMS: int = 512
 _CHAT_DISPATCH_LOCKS: dict[str, asyncio.Lock] = {}
 _STREAM_CHECKPOINT_INTERVAL_SEC: float = 6.0
 _THINKING_UPDATE_MIN_INTERVAL_SEC: float = 0.25
+_TEXT_DELTA_COALESCE_INTERVAL_SEC: float = 0.04
+_TEXT_DELTA_COALESCE_MAX_CHARS: int = 1024
 _WS_SEND_TIMEOUT_SEC: float = 4.0
+
+
+def _prune_recent_client_msg_ids(now_mono: Optional[float] = None) -> None:
+    now = time.monotonic() if now_mono is None else now_mono
+    cutoff = now - _RECENT_CLIENT_MSG_ID_TTL_SEC
+    while _RECENT_CLIENT_MSG_IDS:
+        oldest_key, oldest_ts = next(iter(_RECENT_CLIENT_MSG_IDS.items()))
+        if oldest_ts < cutoff or len(_RECENT_CLIENT_MSG_IDS) > _RECENT_CLIENT_MSG_ID_MAX_ITEMS:
+            _RECENT_CLIENT_MSG_IDS.pop(oldest_key, None)
+        else:
+            break
+
+
+def _is_duplicate_client_msg_id(chat_id: str, client_msg_id: str) -> bool:
+    cid = str(chat_id or "").strip()
+    cmid = str(client_msg_id or "").strip()[:64]
+    if not cid or not cmid:
+        return False
+    _prune_recent_client_msg_ids()
+    if (cid, cmid) in _RECENT_CLIENT_MSG_IDS:
+        return True
+    for q_it in CHAT_TURN_QUEUES.get(cid) or []:
+        if str(q_it.get("client_msg_id") or "").strip()[:64] == cmid:
+            return True
+    return False
+
+
+def _remember_client_msg_id(chat_id: str, client_msg_id: str) -> None:
+    cid = str(chat_id or "").strip()
+    cmid = str(client_msg_id or "").strip()[:64]
+    if not cid or not cmid:
+        return
+    now = time.monotonic()
+    _prune_recent_client_msg_ids(now)
+    key = (cid, cmid)
+    _RECENT_CLIENT_MSG_IDS[key] = now
+    _RECENT_CLIENT_MSG_IDS.move_to_end(key)
+    while len(_RECENT_CLIENT_MSG_IDS) > _RECENT_CLIENT_MSG_ID_MAX_ITEMS:
+        _RECENT_CLIENT_MSG_IDS.popitem(last=False)
 
 
 def _get_chat_dispatch_lock(chat_id: str) -> asyncio.Lock:
@@ -134,6 +190,26 @@ def _get_chat_dispatch_lock(chat_id: str) -> asyncio.Lock:
         lock = asyncio.Lock()
         _CHAT_DISPATCH_LOCKS[cid] = lock
     return lock
+
+
+def _cleanup_idle_chat_dispatch_lock(chat_id: str) -> None:
+    cid = str(chat_id or "").strip()
+    if not cid:
+        return
+    lock = _CHAT_DISPATCH_LOCKS.get(cid)
+    if lock is None or lock.locked() or bool(getattr(lock, "_waiters", None)):
+        return
+    active_t = ACTIVE_TURN_TASKS.get(cid)
+    if active_t is not None and not active_t.done():
+        return
+    if (
+        is_chat_generating(cid)
+        or cid in COMPACTING_CHATS
+        or bool(CHAT_TURN_QUEUES.get(cid))
+    ):
+        return
+    if _CHAT_DISPATCH_LOCKS.get(cid) is lock:
+        _CHAT_DISPATCH_LOCKS.pop(cid, None)
 
 
 def _try_acquire_compaction(
@@ -194,11 +270,13 @@ _SUMMABLE_USAGE_KEYS = (
     "input_tokens",
     "output_tokens",
     "thinking_tokens",
+    "reasoning_tokens",
     "thought_tokens",
     "cache_read_tokens",
     "cached_tokens",
     "cache_write_tokens",
     "total_tokens",
+    "cost_usd",
     "elapsed_ms",
     "duration_ms",
 )
@@ -338,6 +416,8 @@ def merge_assistant_usage(
 
 
 _VALID_REF_CHAT_SCOPES = {"full", "last", "summary"}
+MAX_REFERENCED_CHATS = 12
+MAX_HQ_RETURN_SOURCES = 12
 
 
 def _sanitize_referenced_chat_specs(
@@ -363,10 +443,10 @@ def _sanitize_referenced_chat_specs(
                 continue
             seen.add(cid)
             out.append({"id": cid, "scope": scope})
-            if len(out) >= 3:
+            if len(out) >= MAX_REFERENCED_CHATS:
                 return out
 
-    if isinstance(fallback_ids, list) and len(out) < 3:
+    if isinstance(fallback_ids, list) and len(out) < MAX_REFERENCED_CHATS:
         for item in fallback_ids:
             if isinstance(item, dict):
                 cid = str(item.get("id") or item.get("chat_id") or "").strip()
@@ -379,7 +459,7 @@ def _sanitize_referenced_chat_specs(
                 continue
             seen.add(cid)
             out.append({"id": cid, "scope": scope})
-            if len(out) >= 3:
+            if len(out) >= MAX_REFERENCED_CHATS:
                 break
 
     return out
@@ -487,7 +567,7 @@ def _sanitize_hq_return_sources(raw_data: Any) -> list[dict[str, Any]]:
         if src and (src["chat_id"], src["message_id"]) not in seen:
             seen.add((src["chat_id"], src["message_id"]))
             result.append(src)
-        if len(result) == 4:
+        if len(result) >= MAX_HQ_RETURN_SOURCES:
             break
     return result
 
@@ -685,12 +765,14 @@ def _count_executed_commands_in_msg(src_msg: Optional[dict[str, Any]]) -> int:
         low = name.lower()
         params = tc.get("parameters") if isinstance(tc.get("parameters"), dict) else {}
         is_host_svc = (
-            low.endswith("__host_service_ctl")
+            low == "host_service_ctl"
+            or low.endswith("__host_service_ctl")
             or low.endswith("_host_service_ctl")
             or (low == "call_mcp_tool" and str(params.get("ServerName") or params.get("server_name") or "").lower() == "hub_host")
         )
         is_sbx_exec = (
-            low.endswith("__sandbox_exec")
+            low in ("sandbox_exec", "sandbox_service_ctl", "sandbox_reset")
+            or low.endswith("__sandbox_exec")
             or low.endswith("_sandbox_exec")
             or (low == "call_mcp_tool" and str(params.get("ServerName") or params.get("server_name") or "").lower() == "hub_sandbox")
         )
@@ -840,9 +922,24 @@ class ConnectionManager:
             except Exception:
                 pass
 
-    async def _send_one(self, ws: WebSocket, payload: dict[str, Any]) -> None:
+    async def _send_one(
+        self,
+        ws: WebSocket,
+        payload: dict[str, Any],
+        *,
+        raw_json: Optional[str] = None,
+    ) -> None:
         try:
-            await asyncio.wait_for(ws.send_json(payload), timeout=self.send_timeout_sec)
+            send_text_fn = getattr(ws, "send_text", None)
+            if inspect.iscoroutinefunction(send_text_fn):
+                text_data = (
+                    raw_json
+                    if raw_json is not None
+                    else json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+                )
+                await asyncio.wait_for(send_text_fn(text_data), timeout=self.send_timeout_sec)
+            else:
+                await asyncio.wait_for(ws.send_json(payload), timeout=self.send_timeout_sec)
         except Exception:
             self.disconnect(ws)
             close_fn = getattr(ws, "close", None)
@@ -862,8 +959,9 @@ class ConnectionManager:
         targets = [ws for ws, u in list(self.active.items()) if predicate(u)]
         if not targets:
             return
+        raw_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
         await asyncio.gather(
-            *(self._send_one(ws, payload) for ws in targets),
+            *(self._send_one(ws, payload, raw_json=raw_json) for ws in targets),
             return_exceptions=True,
         )
 
@@ -904,10 +1002,20 @@ class ConnectionManager:
                 deliveries.append((ws, payload if is_adm else guest_payload))
         if not deliveries:
             return
-        await asyncio.gather(
-            *(self._send_one(ws, p) for ws, p in deliveries),
-            return_exceptions=True,
-        )
+        admin_raw_json: Optional[str] = None
+        guest_raw_json: Optional[str] = None
+        tasks = []
+        for ws, p in deliveries:
+            if p is payload:
+                if admin_raw_json is None:
+                    admin_raw_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+                raw = admin_raw_json
+            else:
+                if guest_raw_json is None:
+                    guest_raw_json = json.dumps(guest_payload, separators=(",", ":"), ensure_ascii=False)
+                raw = guest_raw_json
+            tasks.append(self._send_one(ws, p, raw_json=raw))
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def broadcast_models_per_user(
         self,
@@ -1096,6 +1204,8 @@ def purge_deleted_chat_read_ts(chat_id: str) -> None:
     _CHAT_LAST_TERMINAL_TS_MS.pop(cid, None)
     _CHAT_GEN_STARTED_TS_MS.pop(cid, None)
     _CHAT_DISPATCH_LOCKS.pop(cid, None)
+    for key in [k for k in _RECENT_CLIENT_MSG_IDS if k[0] == cid]:
+        _RECENT_CLIENT_MSG_IDS.pop(key, None)
     empty_uids: list[str] = []
     for uid, bucket in list(_USER_CHAT_READ_TS.items()):
         bucket.pop(cid, None)
@@ -1233,8 +1343,39 @@ async def _get_models_for_user(
                 continue
             seen_ids.add(cm_id)
             base_models.append(cm)
+    # Personal OpenRouter direct agent pinned models (`openrouter:<vendor/slug>`, family `openrouter`)
+    try:
+        or_models = await openrouter_engine.get_openrouter_models_for_user(uid)
+    except Exception:
+        or_models = []
+    for om in or_models:
+        om_id = str(om.get("id") or "")
+        if om_id and om_id not in seen_ids:
+            seen_ids.add(om_id)
+            base_models.append(om)
     model_advisor_service.notify_models_discovered(base_models)
     return await model_advisor_service.enrich_models_with_advisor(base_models)
+
+
+async def _broadcast_openrouter_models_to_user(user_id: str) -> None:
+    """Push fresh `models_updated` to `user_id` when OpenRouter key/status/pinned models change."""
+    fresh_u = await database.get_user_by_id(user_id)
+    if not fresh_u or not fresh_u.get("is_active", False):
+        return
+    all_models = get_cached_models()
+    user_models = await _get_models_for_user(all_models, fresh_u)
+    await ws_manager.broadcast_user(
+        user_id,
+        {
+            "type": "models_updated",
+            "models": user_models,
+            "tier_summary": (
+                infer_account_tier(all_models)
+                if fresh_u.get("role") == "admin"
+                else "Рабочее пространство разработчика"
+            ),
+        },
+    )
 
 
 async def _broadcast_claude_state_to_user(user_id: str) -> dict[str, Any]:
@@ -1361,6 +1502,20 @@ async def _get_chat_access_context(
 
 async def _enforce_user_turn_quotas(user: dict[str, Any], model_id: str) -> Optional[str]:
     """Return Russian error reason if non-admin user hits model restriction, daily limit, or reserve."""
+    if is_openrouter_model(model_id):
+        try:
+            openrouter_engine.parse_openrouter_model_spec(model_id)
+        except ValueError as exc:
+            return str(exc)
+        uid_or = str(user.get("id") or "admin")
+        if not await openrouter_service.is_user_openrouter_bridge_active(uid_or):
+            return (
+                "Личный ключ OpenRouter не подключён или поставлен на паузу. "
+                "Откройте карточку OpenRouter в левой панели, чтобы подключить или включить ключ."
+            )
+        # Personal OpenRouter API key: owner's Antigravity quota reserve is NOT applied
+        return None
+
     if is_codex_model(model_id):
         active_cgpt = await database.get_active_user_chatgpt_account(
             str(user.get("id") or "admin"),
@@ -1461,27 +1616,179 @@ def _snapshot_cli_auth_mtime() -> tuple[tuple[bool, int, int], str, int]:
     return (tok_sig, bin_path, bin_mtime_ns)
 
 
+_AUTH_MISSING_ERROR_RE = re.compile(
+    r"(?:"
+    r"not\s+logged\s+in"
+    r"|please\s+log\s*in"
+    r"|login\s+required"
+    r"|logged\s+out"
+    r"|sign\s+in"
+    r"|\bsignin\b"
+    r"|\bunauthenticated\b"
+    r"|\bunauthorized\b"
+    r"|\bhttp\s*401\b"
+    r"|\bstatus\s*401\b"
+    r"|\b401\s+unauthorized\b"
+    r"|invalid\s+credential"
+    r"|missing\s+credential"
+    r"|credentials?\s+expired"
+    r"|expired\s+token"
+    r"|invalid\s+token"
+    r"|token\s+expired"
+    r"|auth\s+token"
+    r"|oauth\s+token"
+    r"|access\s+token"
+    r"|refresh\s+token"
+    r"|authentication\s+failed"
+    r"|re-?authenticate"
+    r")",
+    re.IGNORECASE,
+)
+
+
 def _is_auth_missing_error(detail: str) -> bool:
-    low = (detail or "").lower()
-    return any(
-        kw in low
-        for kw in (
-            "login",
-            "logged",
-            "auth",
-            "credential",
-            "token",
-            "sign in",
-            "signin",
-            "401",
-            "unauthorized",
-            "unauthenticated",
-        )
-    )
+    txt = (detail or "").strip()
+    if not txt:
+        return False
+    return bool(_AUTH_MISSING_ERROR_RE.search(txt))
 
 
-def build_turn_error_extra_hint(err_txt: str, *, is_admin: bool = False) -> str:
-    """Return localized Russian diagnostic hint for known upstream CLI errors."""
+def build_turn_error_extra_hint(
+    err_txt: str,
+    *,
+    is_admin: bool = False,
+    engine: str = "agy",
+) -> str:
+    """Return localized Russian diagnostic hint isolated to the active turn engine."""
+    eng = (engine or "agy").strip().lower()
+    low = (err_txt or "").lower()
+
+    if eng == "openrouter":
+        if any(
+            kw in low
+            for kw in (
+                "недостаточно средств на балансе openrouter",
+                "exceeds your available credits",
+                "insufficient credits",
+                "requires more credits",
+            )
+        ):
+            return (
+                "\n\n💡 *Подсказка: пополните баланс в карточке «OpenRouter» в левой панели "
+                "(после пополнения можно сразу нажать «▶ Продолжить с места остановки») "
+                "или переключите вкладку на более доступную модель в селекторе вверху чата.*"
+            )
+        if any(
+            kw in low
+            for kw in (
+                "исчерпан установленный лимит расходов api-ключа",
+                "key limit",
+                "spending limit",
+            )
+        ):
+            return (
+                "\n\n💡 *Подсказка: увеличьте лимит расходов ключа на странице "
+                "openrouter.ai/settings/keys или обновите ключ в карточке «OpenRouter» в левой панели.*"
+            )
+        if any(
+            kw in low
+            for kw in (
+                "ключ openrouter отклонён",
+                "http 401",
+                "invalid api key",
+            )
+        ):
+            return (
+                "\n\n💡 *Подсказка: откройте карточку «OpenRouter» в левой панели "
+                "и проверьте или замените API-ключ (`sk-or-v1-...`).*"
+            )
+        if any(
+            kw in low
+            for kw in (
+                "настройками приватности данных",
+                "data policy",
+            )
+        ):
+            return (
+                "\n\n💡 *Подсказка: разрешите нужные категории провайдеров на странице "
+                "openrouter.ai/settings/privacy или выберите другую модель.*"
+            )
+        if "потолка цены" in low:
+            return (
+                "\n\n💡 *Подсказка: увеличьте или сбросьте «Макс. цена $/1M» в окне «OpenRouter» "
+                "либо выберите более доступную модель.*"
+            )
+        if any(
+            kw in low
+            for kw in (
+                "http 429",
+                "rate limit",
+                "временно перегружен",
+                "http 502",
+                "http 503",
+                "http 529",
+            )
+        ):
+            return (
+                "\n\n💡 *Подсказка: подождите 30–60 секунд и нажмите "
+                "«▶ Продолжить с места остановки», либо переключите модель вверху чата.*"
+            )
+        if any(
+            kw in low
+            for kw in (
+                "превысил максимальное окно контекста",
+                "context_length",
+                "context length",
+                "maximum context",
+                "prompt is too long",
+            )
+        ):
+            return (
+                "\n\n💡 *Подсказка: нажмите «Сжать контекст» над полем ввода "
+                "или перенесите задачу в новую чистую вкладку.*"
+            )
+        if (
+            any(
+                kw in low
+                for kw in (
+                    "лимит инструментальных раундов",
+                    "без полного итогового отчёта",
+                    "без полного итогового отчета",
+                )
+            )
+            and "💡 *подсказка:" not in low
+        ):
+            if "продолжить с места остановки" in low:
+                return (
+                    "\n\n💡 *Подсказка: перед продолжением можно при желании переключить модель "
+                    "в селекторе вверху чата — все выполненные шаги и собранный контекст сохранятся.*"
+                )
+            return (
+                "\n\n💡 *Подсказка: нажмите «▶ Продолжить с места остановки» или при желании "
+                "переключите модель в селекторе вверху чата — все выполненные шаги сохранятся.*"
+            )
+        return ""
+
+    if eng in ("claude", "codex"):
+        if "подсказка:" in low or "откройте карточку" in low:
+            return ""
+        if _is_auth_missing_error(err_txt):
+            if eng == "claude":
+                return (
+                    "\n\n💡 *Подсказка: откройте карточку «Claude Code» в левой панели "
+                    "и обновите OAuth-подключение или выберите активный аккаунт.*"
+                )
+            return (
+                "\n\n💡 *Подсказка: откройте карточку «ChatGPT · Plus» в левой панели "
+                "и переавторизуйте аккаунт Codex.*"
+            )
+        if is_transient_stream_error(err_txt):
+            return (
+                "\n\n💡 *Сетевой поток оборвался по таймауту даже после авто-продолжения. "
+                "Если контекст вкладки превысил ~70%, сожмите его или отправьте задачу в новую чистую вкладку.*"
+            )
+        return ""
+
     if is_gemini_location_unsupported_error(err_txt):
         return (
             "\n\n💡 *Регион текущего IP-маршрута не поддерживается Google Gemini API (код 400). "
@@ -1984,6 +2291,7 @@ async def lifespan(_app: FastAPI):
     await openrouter_service.sync_all_users_openrouter_cli_files()
     await sandbox_service.sync_all_users_sandbox_cli_files()
     await host_service_manager.sync_all_users_host_cli_files()
+    await agents_service.sync_all_users_agents_cli_files()
     sandbox_service.start_sandbox_reaper()
     host_service_manager.start_host_services_watchdog()
     from .storage_maintenance import cleanup_stale_large_prompt_files
@@ -1996,12 +2304,30 @@ async def lifespan(_app: FastAPI):
     watch_task = asyncio.create_task(_watch_account_sync_loop())
     gdrive_sync_task: Optional[asyncio.Task] = None
     advisor_cal_task: Optional[asyncio.Task] = None
+    agents_autosync_task: Optional[asyncio.Task] = None
+    agents_autosync_stop_event: Optional[asyncio.Event] = None
     if not (os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules):
         gdrive_sync_task = asyncio.create_task(_gdrive_auto_sync_loop())
         advisor_cal_task = asyncio.create_task(_advisor_auto_calibration_loop())
+        agents_autosync_stop_event = asyncio.Event()
+        agents_autosync_task = asyncio.create_task(
+            agents_service.agents_autosync_loop(agents_autosync_stop_event)
+        )
+        xray_subscriptions.start_supervisor(
+            has_active_generations=lambda: bool(active_generations),
+            on_route_changed=_on_xray_subscription_route_changed,
+        )
     try:
         yield
     finally:
+        if agents_autosync_stop_event is not None:
+            agents_autosync_stop_event.set()
+        if agents_autosync_task is not None:
+            agents_autosync_task.cancel()
+            try:
+                await agents_autosync_task
+            except asyncio.CancelledError:
+                pass
         if advisor_cal_task is not None:
             advisor_cal_task.cancel()
             try:
@@ -2053,9 +2379,11 @@ async def lifespan(_app: FastAPI):
                 await asyncio.wait(shutdown_tasks, timeout=3.0)
             except Exception:
                 pass
+        await native_live_audio.shutdown_native_live_audio()
         await host_service_manager.stop_host_services_watchdog()
         await sandbox_service.stop_sandbox_reaper()
         await tunnel.stop_tunnel_supervisor()
+        await xray_subscriptions.stop_supervisor()
         await proxy_router.shutdown_all_tunnels()
         await database.close_db_pool()
 
@@ -2264,6 +2592,30 @@ class UpdateAdminProxyRequest(BaseModel):
     proxy_spec: Optional[str] = None
 
 
+class CreateXraySubscriptionRequest(BaseModel):
+    url: str
+    title: Optional[str] = ""
+
+
+class PatchXraySubscriptionRequest(BaseModel):
+    enabled: Optional[bool] = None
+    title: Optional[str] = None
+    url: Optional[str] = None
+
+
+class SyncXraySubscriptionsRequest(BaseModel):
+    sub_id: Optional[str] = None
+
+
+class UpdateXraySubscriptionPolicyRequest(BaseModel):
+    priority_keys: Optional[list[str]] = None
+    auto_failback: Optional[bool] = None
+    check_interval_sec: Optional[int] = None
+    sync_interval_hours: Optional[int] = None
+    all_down_retry_sec: Optional[int] = None
+    activate_node_key: Optional[str] = None
+
+
 class ProbeProxyRouteRequest(BaseModel):
     mode: Optional[str] = None
     proxy_spec: Optional[str] = None
@@ -2317,6 +2669,8 @@ class UpdateOpenRouterConfigRequest(BaseModel):
     is_enabled: Optional[bool] = None
     default_model: Optional[str] = None
     custom_rules: Optional[str] = None
+    agent_rules: Optional[str] = None
+    pinned_models: Optional[list[str]] = None
     max_price_per_m: Optional[float] = None
     daily_spend_limit_usd: Optional[float] = None
     smart_titles_enabled: Optional[bool] = None
@@ -2387,12 +2741,27 @@ class LiveTtsRequest(BaseModel):
     rate: Optional[str] = "+15%"
 
 
+class UpdateNativeLiveAudioConfigRequest(BaseModel):
+    is_enabled: Optional[bool] = None
+    openai_api_key: Optional[str] = None
+    clear_openai_key: bool = False
+    openai_voice: Optional[str] = None
+    openai_model: Optional[str] = None
+
+
+class TestNativeLiveAudioRequest(BaseModel):
+    provider: Literal["openai"] = "openai"
+    api_key: Optional[str] = None
+    model: Optional[str] = None
+
+
 class SaveProjectMemoryRequest(BaseModel):
     passport_overview: Optional[str] = None
     passport_rules: Optional[str] = None
     passport_file_map: Optional[str] = None
     changelog: Optional[list[dict[str, Any]]] = None
     disable_default_guardrails: Optional[bool] = None
+    default_agent_ids: Optional[list[str]] = None
 
 
 class GenerateProjectMemoryRequest(BaseModel):
@@ -2413,6 +2782,49 @@ class ReorderProjectsRequest(BaseModel):
 class UpdateProjectSettingsRequest(BaseModel):
     extra_dirs: list[str] = Field(default_factory=list)
     disable_default_guardrails: Optional[bool] = None
+    default_agent_ids: Optional[list[str]] = None
+
+
+class CreateHubAgentRequest(BaseModel):
+    preset_id: str = ""
+    name: str = ""
+    slug: str = ""
+    icon: str = ""
+    description: str = ""
+    system_prompt: str = ""
+    doc_urls: Optional[list[str]] = None
+    manual_docs_md: str = ""
+    mcp_mode: str = ""
+    mcp_config: Optional[dict[str, Any]] = None
+    auto_sync_hours: Optional[int] = None
+    sync_remote: Optional[bool] = None
+
+
+class UpdateHubAgentRequest(BaseModel):
+    name: Optional[str] = None
+    slug: Optional[str] = None
+    icon: Optional[str] = None
+    description: Optional[str] = None
+    system_prompt: Optional[str] = None
+    doc_urls: Optional[list[str]] = None
+    manual_docs_md: Optional[str] = None
+    mcp_mode: Optional[str] = None
+    mcp_config: Optional[dict[str, Any]] = None
+    auto_sync_hours: Optional[int] = None
+
+
+class SearchHubAgentRequest(BaseModel):
+    query: str = ""
+    limit: int = 6
+
+
+class PatchChatAgentsRequest(BaseModel):
+    agent_ids: Optional[list[str]] = None
+    inherit_project: bool = False
+
+
+class UpdateProjectAgentsRequest(BaseModel):
+    default_agent_ids: list[str] = Field(default_factory=list)
 
 
 class ProjectEnvEntryPayload(BaseModel):
@@ -2827,9 +3239,7 @@ async def system_info(current_user: dict[str, Any] = Depends(auth.get_current_us
     net = config.get_network_endpoints()
     net["tunnel"] = tunnel.get_tunnel_status()
     fast_quotas = get_cached_account_quotas_fast()
-    proxy_status = await asyncio.to_thread(
-        proxy_router.get_proxy_status_payload, is_admin=is_admin
-    )
+    proxy_status = await _get_proxy_status_payload_async(is_admin=is_admin)
 
     if is_admin:
         active_profile, all_profiles, users_list, cli_info = await asyncio.gather(
@@ -3206,14 +3616,46 @@ async def _refresh_agy_after_route_change() -> None:
         pass
 
 
+async def _get_proxy_status_payload_async(
+    *,
+    is_admin: bool,
+    probe_xray_version: bool = True,
+) -> dict[str, Any]:
+    payload = await asyncio.to_thread(
+        proxy_router.get_proxy_status_payload,
+        is_admin=is_admin,
+        probe_xray_version=probe_xray_version,
+    )
+    if is_admin:
+        try:
+            payload["subscriptions_data"] = await xray_subscriptions.build_subscriptions_status_data()
+        except Exception as exc:
+            logger.warning("Failed to build subscriptions_data payload: %s", exc)
+    return payload
+
+
+async def _on_xray_subscription_route_changed() -> None:
+    invalidate_agy_route_caches()
+    try:
+        status_payload = await _get_proxy_status_payload_async(
+            is_admin=True, probe_xray_version=False
+        )
+        await ws_manager.broadcast_admins(
+            {
+                "type": "proxy_settings_updated",
+                "proxy_settings": status_payload,
+            }
+        )
+    except Exception:
+        pass
+
+
 @app.get("/api/proxy/status")
 async def api_get_proxy_status(
     current_user: dict[str, Any] = Depends(auth.get_current_user),
 ):
     is_admin = current_user.get("role") == "admin"
-    return await asyncio.to_thread(
-        proxy_router.get_proxy_status_payload, is_admin=is_admin
-    )
+    return await _get_proxy_status_payload_async(is_admin=is_admin)
 
 
 @app.put("/api/admin/proxy")
@@ -3222,10 +3664,10 @@ async def api_put_admin_proxy(
     _admin: dict[str, Any] = Depends(auth.require_admin),
 ):
     mode = (body.mode or "").strip().lower()
-    if mode not in ("system_auto", "custom", "direct"):
+    if mode not in ("system_auto", "custom", "subscription", "direct"):
         raise HTTPException(
             status_code=400,
-            detail="Недопустимый режим глобального прокси (разрешены 'system_auto', 'custom', 'direct')",
+            detail="Недопустимый режим глобального прокси (разрешены 'system_auto', 'custom', 'subscription', 'direct')",
         )
 
     clean_spec = (body.proxy_spec or "").strip() if body.proxy_spec is not None else ""
@@ -3258,9 +3700,18 @@ async def api_put_admin_proxy(
 
     await proxy_router.reload_routes_from_db()
     invalidate_agy_route_caches()
-    status_payload = await asyncio.to_thread(
-        proxy_router.get_proxy_status_payload, is_admin=True
-    )
+    if mode == "subscription":
+        xray_subscriptions.wake_supervisor()
+        subs_chk = await database.list_xray_subscriptions(enabled_only=True, include_public_nodes=True)
+        for s in subs_chk:
+            for n in s.get("nodes") or []:
+                if str(n.get("protocol") or "").lower() in ("vless", "vmess", "trojan", "ss"):
+                    requires_xray = True
+                    break
+            if requires_xray:
+                break
+
+    status_payload = await _get_proxy_status_payload_async(is_admin=True)
     await ws_manager.broadcast_admins(
         {
             "type": "proxy_settings_updated",
@@ -3275,6 +3726,243 @@ async def api_put_admin_proxy(
     }
 
 
+@app.post("/api/admin/proxy/subscriptions")
+async def api_admin_create_xray_subscription(
+    body: CreateXraySubscriptionRequest,
+    _admin: dict[str, Any] = Depends(auth.require_admin),
+):
+    try:
+        created = await xray_subscriptions.add_subscription_from_url(
+            body.url,
+            title=str(body.title or ""),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+    g_cfg = await database.get_global_proxy_settings(include_decrypted_proxy=False)
+    if g_cfg.get("mode") == "subscription":
+        await proxy_router.reload_routes_from_db()
+        invalidate_agy_route_caches()
+        xray_subscriptions.wake_supervisor()
+
+    status_payload = await _get_proxy_status_payload_async(is_admin=True, probe_xray_version=False)
+    await ws_manager.broadcast_admins(
+        {
+            "type": "proxy_settings_updated",
+            "proxy_settings": status_payload,
+        }
+    )
+    return {
+        "ok": True,
+        "subscription": created,
+        "proxy_settings": status_payload,
+    }
+
+
+@app.patch("/api/admin/proxy/subscriptions/{sub_id}")
+async def api_admin_patch_xray_subscription(
+    sub_id: str,
+    body: PatchXraySubscriptionRequest,
+    _admin: dict[str, Any] = Depends(auth.require_admin),
+):
+    existing = await database.get_xray_subscription(sub_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Подписка Xray не найдена")
+
+    new_url: Optional[str] = None
+    if body.url is not None and str(body.url).strip():
+        try:
+            new_url = xray_subscriptions.validate_subscription_url(body.url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    try:
+        updated = await database.update_xray_subscription(
+            sub_id,
+            title=body.title,
+            raw_url=new_url,
+            enabled=body.enabled,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    if not updated:
+        raise HTTPException(status_code=404, detail="Подписка Xray не найдена")
+
+    sync_res: Optional[dict[str, Any]] = None
+    if new_url is not None:
+        sync_res = await xray_subscriptions.sync_single_subscription(sub_id)
+        updated = sync_res.get("subscription") or updated
+
+    g_cfg = await database.get_global_proxy_settings(include_decrypted_proxy=False)
+    if g_cfg.get("mode") == "subscription":
+        await proxy_router.reload_routes_from_db()
+        invalidate_agy_route_caches()
+        xray_subscriptions.wake_supervisor()
+
+    status_payload = await _get_proxy_status_payload_async(is_admin=True, probe_xray_version=False)
+    await ws_manager.broadcast_admins(
+        {
+            "type": "proxy_settings_updated",
+            "proxy_settings": status_payload,
+        }
+    )
+    return {
+        "ok": True,
+        "subscription": updated,
+        "sync_result": sync_res,
+        "proxy_settings": status_payload,
+    }
+
+
+@app.delete("/api/admin/proxy/subscriptions/{sub_id}")
+async def api_admin_delete_xray_subscription(
+    sub_id: str,
+    _admin: dict[str, Any] = Depends(auth.require_admin),
+):
+    ok = await database.delete_xray_subscription(sub_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Подписка Xray не найдена")
+
+    g_cfg = await database.get_global_proxy_settings(include_decrypted_proxy=False)
+    if g_cfg.get("mode") == "subscription":
+        await proxy_router.reload_routes_from_db()
+        invalidate_agy_route_caches()
+        xray_subscriptions.wake_supervisor()
+
+    status_payload = await _get_proxy_status_payload_async(is_admin=True, probe_xray_version=False)
+    await ws_manager.broadcast_admins(
+        {
+            "type": "proxy_settings_updated",
+            "proxy_settings": status_payload,
+        }
+    )
+    return {
+        "ok": True,
+        "deleted_id": sub_id,
+        "proxy_settings": status_payload,
+    }
+
+
+@app.post("/api/admin/proxy/subscriptions/sync")
+async def api_admin_sync_xray_subscriptions(
+    body: Optional[SyncXraySubscriptionsRequest] = None,
+    _admin: dict[str, Any] = Depends(auth.require_admin),
+):
+    target_sub_id = str((body.sub_id if body else "") or "").strip() or None
+    try:
+        sync_results = await xray_subscriptions.sync_enabled_subscriptions(sub_id=target_sub_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Подписка Xray не найдена")
+
+    # Batch-ping all nodes of enabled subscriptions after sync
+    ordered, by_key = await xray_subscriptions._load_enabled_nodes_map()
+    ping_results: dict[str, Any] = {}
+    if ordered:
+        ping_results = await xray_subscriptions.probe_subscription_nodes_batch(ordered)
+
+    # Refresh active tunnel if its config changed and no generation is running
+    g_cfg = await database.get_global_proxy_settings(include_decrypted_proxy=False)
+    if g_cfg.get("mode") == "subscription":
+        rt = proxy_router.get_global_subscription_runtime_state()
+        active_nk = str(rt.get("active_node_key") or "")
+        active_hash = str(rt.get("active_config_hash") or "")
+        if active_nk and active_nk in by_key and not active_generations:
+            refreshed = by_key[active_nk]
+            if refreshed.get("config_hash") and refreshed["config_hash"] != active_hash:
+                try:
+                    await xray_subscriptions.activate_subscription_node(active_nk, force_restart=True)
+                except Exception as exc:
+                    logger.warning("Restart after manual subscription sync failed: %s", exc)
+        elif not rt.get("tunnel_alive") and ordered:
+            await proxy_router.reload_routes_from_db()
+        invalidate_agy_route_caches()
+        xray_subscriptions.wake_supervisor()
+
+    status_payload = await _get_proxy_status_payload_async(is_admin=True, probe_xray_version=False)
+    await ws_manager.broadcast_admins(
+        {
+            "type": "proxy_settings_updated",
+            "proxy_settings": status_payload,
+        }
+    )
+    return {
+        "ok": True,
+        "results": sync_results,
+        "ping_count": len(ping_results),
+        "proxy_settings": status_payload,
+    }
+
+
+@app.post("/api/admin/proxy/subscriptions/ping")
+async def api_admin_ping_xray_subscription_nodes(
+    _admin: dict[str, Any] = Depends(auth.require_admin),
+):
+    ordered, _by_key = await xray_subscriptions._load_enabled_nodes_map()
+    ping_results = await xray_subscriptions.probe_subscription_nodes_batch(ordered) if ordered else {}
+    xray_subscriptions.wake_supervisor()
+
+    status_payload = await _get_proxy_status_payload_async(is_admin=True, probe_xray_version=False)
+    await ws_manager.broadcast_admins(
+        {
+            "type": "proxy_settings_updated",
+            "proxy_settings": status_payload,
+        }
+    )
+    return {
+        "ok": True,
+        "ping_count": len(ping_results),
+        "alive_count": sum(1 for v in ping_results.values() if v.get("ok")),
+        "proxy_settings": status_payload,
+    }
+
+
+@app.put("/api/admin/proxy/subscriptions/policy")
+async def api_admin_put_xray_subscription_policy(
+    body: UpdateXraySubscriptionPolicyRequest,
+    _admin: dict[str, Any] = Depends(auth.require_admin),
+):
+    policy = await database.save_xray_subscription_policy(
+        priority_keys=body.priority_keys,
+        auto_failback=body.auto_failback,
+        check_interval_sec=body.check_interval_sec,
+        sync_interval_hours=body.sync_interval_hours,
+        all_down_retry_sec=body.all_down_retry_sec,
+    )
+
+    activated_info: Optional[dict[str, Any]] = None
+    clean_activate = str(body.activate_node_key or "").strip()
+    if clean_activate:
+        try:
+            activated_info = await xray_subscriptions.activate_subscription_node(clean_activate)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except proxy_router.ProxyRouteError as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+        invalidate_agy_route_caches()
+        _spawn_telemetry_task(_refresh_agy_after_route_change())
+    else:
+        g_cfg = await database.get_global_proxy_settings(include_decrypted_proxy=False)
+        if g_cfg.get("mode") == "subscription":
+            xray_subscriptions.wake_supervisor()
+
+    status_payload = await _get_proxy_status_payload_async(is_admin=True, probe_xray_version=False)
+    await ws_manager.broadcast_admins(
+        {
+            "type": "proxy_settings_updated",
+            "proxy_settings": status_payload,
+        }
+    )
+    return {
+        "ok": True,
+        "policy": policy,
+        "activated": activated_info,
+        "proxy_settings": status_payload,
+    }
+
+
 @app.post("/api/admin/xray/install")
 async def api_admin_install_xray(
     _admin: dict[str, Any] = Depends(auth.require_admin),
@@ -3286,9 +3974,8 @@ async def api_admin_install_xray(
 
     await proxy_router.reload_routes_from_db()
     invalidate_agy_route_caches()
-    status_payload = await asyncio.to_thread(
-        proxy_router.get_proxy_status_payload, is_admin=True
-    )
+    xray_subscriptions.wake_supervisor()
+    status_payload = await _get_proxy_status_payload_async(is_admin=True)
     await ws_manager.broadcast_admins(
         {
             "type": "proxy_settings_updated",
@@ -3372,9 +4059,7 @@ async def api_save_account_profile(
     invalidate_agy_route_caches()
     active_profile = await database.get_active_account_profile()
     all_profiles = await database.list_account_profiles()
-    status_payload = await asyncio.to_thread(
-        proxy_router.get_proxy_status_payload, is_admin=True
-    )
+    status_payload = await _get_proxy_status_payload_async(is_admin=True)
     await ws_manager.broadcast_admins(
         {
             "type": "account_profile_updated",
@@ -3409,9 +4094,7 @@ async def api_activate_account_profile(
     await proxy_router.reload_routes_from_db()
     invalidate_agy_route_caches()
     all_profiles = await database.list_account_profiles()
-    status_payload = await asyncio.to_thread(
-        proxy_router.get_proxy_status_payload, is_admin=True
-    )
+    status_payload = await _get_proxy_status_payload_async(is_admin=True)
     await ws_manager.broadcast_admins(
         {
             "type": "account_profile_updated",
@@ -3445,9 +4128,7 @@ async def api_delete_account_profile(
     invalidate_agy_route_caches()
     active_profile = await database.get_active_account_profile()
     all_profiles = await database.list_account_profiles()
-    status_payload = await asyncio.to_thread(
-        proxy_router.get_proxy_status_payload, is_admin=True
-    )
+    status_payload = await _get_proxy_status_payload_async(is_admin=True)
     await ws_manager.broadcast_admins(
         {
             "type": "account_profile_updated",
@@ -3589,6 +4270,24 @@ async def mcp_files_gateway(request: Request, mcp_token: str):
 
 
 @app.api_route(
+    "/mcp/docs/{mcp_token}",
+    methods=["POST", "GET", "DELETE"],
+    include_in_schema=False,
+)
+async def mcp_docs_gateway(request: Request, mcp_token: str):
+    return await doc_generator.handle_mcp_docs_http(request, mcp_token)
+
+
+@app.api_route(
+    "/mcp/agents/{mcp_token}",
+    methods=["POST", "GET", "DELETE"],
+    include_in_schema=False,
+)
+async def mcp_agents_gateway(request: Request, mcp_token: str):
+    return await agents_service.handle_mcp_agents_http(request, mcp_token)
+
+
+@app.api_route(
     "/mcp/host/{mcp_token}",
     methods=["POST", "GET", "DELETE"],
     include_in_schema=False,
@@ -3706,6 +4405,8 @@ async def api_put_openrouter_config(
             is_enabled=body.is_enabled,
             default_model=body.default_model,
             custom_rules=body.custom_rules,
+            agent_rules=body.agent_rules,
+            pinned_models=body.pinned_models,
             max_price_per_m=body.max_price_per_m,
             daily_spend_limit_usd=body.daily_spend_limit_usd,
             smart_titles_enabled=body.smart_titles_enabled,
@@ -3723,8 +4424,9 @@ async def api_put_openrouter_config(
     )
     await ws_manager.broadcast_user(
         uid,
-        {"type": "openrouter_updated", "summary": summary},
+        {"type": "openrouter_updated", "summary": summary, "config": cfg},
     )
+    await _broadcast_openrouter_models_to_user(uid)
     return {
         "ok": True,
         "config": cfg,
@@ -3897,8 +4599,9 @@ async def api_delete_openrouter_key(
     )
     await ws_manager.broadcast_user(
         uid,
-        {"type": "openrouter_updated", "summary": summary},
+        {"type": "openrouter_updated", "summary": summary, "config": cfg},
     )
+    await _broadcast_openrouter_models_to_user(uid)
     return {
         "ok": True,
         "config": cfg,
@@ -3937,18 +4640,39 @@ async def api_clear_openrouter_logs(
 async def api_search_openrouter_models(
     q: str = Query(""),
     max_price_per_m: float = Query(0.0),
-    limit: int = Query(35),
+    limit: int = Query(60),
     refresh: bool = Query(False),
-    _current_user: dict[str, Any] = Depends(auth.get_current_user),
+    tools_only: bool = Query(False),
+    unmoderated_only: bool = Query(False),
+    reasoning_only: bool = Query(False),
+    free_only: bool = Query(False),
+    pinned_only: bool = Query(False),
+    sort: str = Query("popular"),
+    current_user: dict[str, Any] = Depends(auth.get_current_user),
 ):
     if refresh:
         await openrouter_service.get_openrouter_models_catalog(force_refresh=True)
+    cfg = await database.get_user_openrouter_config(current_user["id"])
+    pinned_list = list(cfg.get("pinned_models") or [])
+    meta_out: dict[str, Any] = {}
     items = await openrouter_service.search_openrouter_models(
         query=q,
         max_price_per_m=max(0.0, float(max_price_per_m or 0.0)),
-        limit=max(1, min(int(limit or 35), 80)),
+        limit=max(1, min(int(limit or 60), 200)),
+        tools_only=bool(tools_only),
+        unmoderated_only=bool(unmoderated_only),
+        reasoning_only=bool(reasoning_only),
+        free_only=bool(free_only),
+        pinned_only=bool(pinned_only),
+        pinned_ids=pinned_list,
+        sort=str(sort or "popular"),
+        meta_out=meta_out,
     )
-    return {"models": items}
+    return {
+        "models": items,
+        "total_matched": int(meta_out.get("total_matched", len(items))),
+        "pinned_models": pinned_list,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -4735,31 +5459,123 @@ async def api_voice_status(_u: dict[str, Any] = Depends(auth.get_current_user)):
 async def api_voice_live_capabilities(
     current_user: dict[str, Any] = Depends(auth.get_current_user),
 ):
-    all_models = await fetch_available_models()
-    user_models = await _get_models_for_user(all_models, current_user)
-    user_model_ids = {m["id"] for m in user_models}
-    turbo_models = [
-        c for c in tts_service.LIVE_TURBO_MODEL_CANDIDATES if c["id"] in user_model_ids
-    ]
-    if not turbo_models and user_models:
-        turbo_models = [
-            {"id": user_models[0]["id"], "label": user_models[0].get("name") or user_models[0]["id"]}
-        ]
-    default_turbo = (
-        turbo_models[0]["id"]
-        if turbo_models
-        else "gemini-3.8-flash-low"
+    native_cfg = await database.get_user_live_audio_public_config(current_user)
+    or_cfg = await database.get_user_openrouter_config(str(current_user["id"]))
+    native_enabled = bool(native_cfg.get("is_enabled", True))
+    has_openai_direct = bool(native_enabled and native_cfg.get("has_openai_key"))
+    has_openrouter = bool(or_cfg.get("has_key") and or_cfg.get("is_enabled", True))
+    voice_ready = bool(has_openai_direct or has_openrouter)
+    active_transport = (
+        "openai_realtime"
+        if has_openai_direct
+        else ("openrouter_audio" if has_openrouter else "none")
     )
+    voice_models = native_live_audio.get_chatgpt_voice_public_models()
+    openai_voices = list(native_live_audio.OPENAI_CHATGPT_VOICES)
+    default_voice = str(native_cfg.get("openai_voice") or database.DEFAULT_OPENAI_CHATGPT_VOICE)
+    enriched_cfg = {
+        **native_cfg,
+        "has_openrouter_fallback": has_openrouter,
+        "active_transport": active_transport,
+    }
     return {
         "live_voice_supported": True,
-        "tts_available": tts_service.is_edge_tts_available(),
-        "default_voice": tts_service.DEFAULT_TTS_VOICE,
-        "voices": tts_service.get_allowed_tts_voices_list(),
-        "default_rate": "+15%",
-        "default_turbo_model": default_turbo,
-        "turbo_models": turbo_models,
+        "voice_ready": voice_ready,
+        "active_transport": active_transport,
+        "default_model": "chatgpt_voice",
+        "default_turbo_model": "chatgpt_voice",
+        "models": voice_models,
+        "turbo_models": voice_models,
+        "default_voice": default_voice,
+        "voices": openai_voices,
+        "contours": {
+            "chatgpt_voice": voice_ready,
+            "openai_realtime": has_openai_direct,
+            "openrouter_audio": has_openrouter,
+        },
+        "native_voices": {
+            "openai": openai_voices,
+        },
+        "native_config": enriched_cfg,
         "stt_status": voice.get_voice_status(),
     }
+
+
+@app.get("/api/voice/native-config")
+async def api_get_voice_native_config(
+    current_user: dict[str, Any] = Depends(auth.get_current_user),
+):
+    cfg = await database.get_user_live_audio_public_config(current_user)
+    or_cfg = await database.get_user_openrouter_config(str(current_user["id"]))
+    has_openrouter = bool(or_cfg.get("has_key") and or_cfg.get("is_enabled", True))
+    has_openai_direct = bool(cfg.get("is_enabled", True) and cfg.get("has_openai_key"))
+    active_transport = (
+        "openai_realtime"
+        if has_openai_direct
+        else ("openrouter_audio" if has_openrouter else "none")
+    )
+    enriched = {
+        **cfg,
+        "has_openrouter_fallback": has_openrouter,
+        "active_transport": active_transport,
+    }
+    return {
+        **enriched,
+        "config": enriched,
+        "native_voices": {
+            "openai": list(native_live_audio.OPENAI_CHATGPT_VOICES),
+        },
+    }
+
+
+@app.put("/api/voice/native-config")
+async def api_put_voice_native_config(
+    body: UpdateNativeLiveAudioConfigRequest,
+    current_user: dict[str, Any] = Depends(auth.get_current_user),
+):
+    try:
+        cfg = await database.upsert_user_live_audio_config(
+            current_user,
+            is_enabled=body.is_enabled,
+            openai_api_key=body.openai_api_key,
+            clear_openai_key=body.clear_openai_key,
+            openai_voice=body.openai_voice,
+            openai_model=body.openai_model,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    or_cfg = await database.get_user_openrouter_config(str(current_user["id"]))
+    has_openrouter = bool(or_cfg.get("has_key") and or_cfg.get("is_enabled", True))
+    has_openai_direct = bool(cfg.get("is_enabled", True) and cfg.get("has_openai_key"))
+    active_transport = (
+        "openai_realtime"
+        if has_openai_direct
+        else ("openrouter_audio" if has_openrouter else "none")
+    )
+    enriched = {
+        **cfg,
+        "has_openrouter_fallback": has_openrouter,
+        "active_transport": active_transport,
+    }
+    return {
+        "ok": True,
+        **enriched,
+        "config": enriched,
+    }
+
+
+@app.post("/api/voice/native-config/test")
+async def api_test_voice_native_config(
+    body: TestNativeLiveAudioRequest,
+    current_user: dict[str, Any] = Depends(auth.get_current_user),
+):
+    return await native_live_audio.test_native_provider_connection(
+        current_user,
+        provider=body.provider,
+        api_key_override=body.api_key,
+        model_override=body.model,
+        timeout_sec=8.0,
+    )
 
 
 @app.post("/api/voice/tts")
@@ -5238,7 +6054,16 @@ async def api_create_chat(
     allowed_ids = {m["id"] for m in allowed_models}
     cli_ok = bool(get_cli_auth_status().get("ok", True))
     req_model = (body.model or "").strip()
-    if req_model and req_model in allowed_ids and (is_codex_model(req_model) or is_claude_code_model(req_model)):
+    if req_model and is_openrouter_model(req_model):
+        if is_valid_openrouter_model_id(req_model) and await openrouter_service.is_user_openrouter_bridge_active(current_user["id"]):
+            chosen_model = req_model
+        else:
+            chosen_model = resolve_active_model_id(
+                pick_default_model_id(allowed_models),
+                allowed_models,
+                cli_online=cli_ok,
+            )
+    elif req_model and req_model in allowed_ids and (is_codex_model(req_model) or is_claude_code_model(req_model)):
         chosen_model = req_model
     else:
         chosen_model = resolve_active_model_id(
@@ -5660,7 +6485,17 @@ async def api_update_chat(
         new_access = _cap_access_mode_for_user(candidate_access, effective_kind, current_user)
 
     new_model = body.model
-    if new_model is not None and not is_admin:
+    if new_model is not None and is_openrouter_model(new_model):
+        try:
+            openrouter_engine.parse_openrouter_model_spec(new_model)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if not await openrouter_service.is_user_openrouter_bridge_active(current_user["id"]):
+            raise HTTPException(
+                status_code=403,
+                detail="Личный ключ OpenRouter не подключён или поставлен на паузу.",
+            )
+    elif new_model is not None and not is_admin:
         all_models = await fetch_available_models()
         allowed_ids = {m["id"] for m in await _get_models_for_user(all_models, current_user)}
         if allowed_ids and new_model not in allowed_ids:
@@ -5732,6 +6567,316 @@ async def api_update_chat(
         updated = dict(updated)
         updated.pop("project_path", None)
     return {"chat": updated, "context_stats": updated["context_stats"]}
+
+
+def _validate_agent_request_security(
+    *,
+    doc_urls: list[str],
+    mcp_mode: str,
+    mcp_config: Optional[dict[str, Any]],
+    is_admin: bool,
+) -> None:
+    if mcp_mode == "stdio" and not is_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Режим stdio MCP для контекстного агента разрешён строго администратору.",
+        )
+    for u in doc_urls:
+        try:
+            agents_service.validate_agent_url_security(u, is_admin=is_admin, resolve_dns=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Недопустимый URL документации: {exc}")
+    if mcp_mode == "http" and isinstance(mcp_config, dict):
+        mcp_url = str(mcp_config.get("url") or "").strip()
+        if mcp_url:
+            try:
+                agents_service.validate_agent_url_security(
+                    mcp_url, is_admin=is_admin, resolve_dns=False
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"Недопустимый URL внешнего MCP: {exc}"
+                )
+
+
+@app.get("/api/agents")
+async def api_list_hub_agents(
+    current_user: dict[str, Any] = Depends(auth.get_current_user),
+):
+    is_admin = str(current_user.get("role") or "").strip().lower() == "admin"
+    agents = await database.list_hub_agents(current_user["id"], include_secret_config=False)
+    return {
+        "ok": True,
+        "agents": agents,
+        "presets": agents_service.list_public_presets(),
+        "can_use_stdio": is_admin,
+    }
+
+
+@app.post("/api/agents")
+async def api_create_hub_agent(
+    body: CreateHubAgentRequest,
+    current_user: dict[str, Any] = Depends(auth.get_current_user),
+):
+    is_admin = str(current_user.get("role") or "").strip().lower() == "admin"
+    preset_id = str(body.preset_id or "").strip()
+    preset: Optional[dict[str, Any]] = None
+    if preset_id:
+        preset = agents_service.BUILTIN_AGENT_PRESETS_BY_ID.get(preset_id)
+        if not preset:
+            raise HTTPException(status_code=400, detail=f"Неизвестный пресет агента: {preset_id}")
+
+    name = str(body.name or (preset["name"] if preset else "")).strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Укажите название контекстного агента.")
+    slug = str(body.slug or (preset["slug"] if preset else "")).strip()
+    icon = str(body.icon or (preset["icon"] if preset else "🧩")).strip() or "🧩"
+    description = str(body.description or (preset["description"] if preset else "")).strip()
+    system_prompt = body.system_prompt if body.system_prompt else (preset["system_prompt"] if preset else "")
+    doc_urls = list(body.doc_urls) if body.doc_urls is not None else list((preset or {}).get("doc_urls") or [])
+    manual_docs_md = body.manual_docs_md if body.manual_docs_md else (preset["manual_docs_md"] if preset else "")
+    mcp_mode = str(body.mcp_mode or (preset["mcp_mode"] if preset else "none")).strip().lower()
+    mcp_config = body.mcp_config if body.mcp_config is not None else (
+        dict(preset.get("mcp_config") or {}) if preset else None
+    )
+    auto_sync_hours = (
+        int(body.auto_sync_hours)
+        if body.auto_sync_hours is not None
+        else int((preset or {}).get("auto_sync_hours") or 0)
+    )
+
+    _validate_agent_request_security(
+        doc_urls=doc_urls,
+        mcp_mode=mcp_mode,
+        mcp_config=mcp_config,
+        is_admin=is_admin,
+    )
+
+    try:
+        created = await database.create_hub_agent(
+            current_user["id"],
+            name=name,
+            slug=slug,
+            icon=icon,
+            description=description,
+            preset_id=preset_id,
+            system_prompt=system_prompt,
+            doc_urls=doc_urls,
+            manual_docs_md=manual_docs_md,
+            mcp_mode=mcp_mode,
+            mcp_config=mcp_config,
+            auto_sync_hours=auto_sync_hours,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    # Immediate indexing of built-in/manual reference; optional sync/background fetch for doc_urls
+    in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules)
+    if body.sync_remote is True and created.get("doc_urls"):
+        sync_res = await agents_service.sync_agent_docs(
+            created["id"],
+            owner_id=current_user["id"],
+            is_admin=is_admin,
+            fetch_remote=True,
+        )
+        created = sync_res["agent"] or created
+    else:
+        sync_res = await agents_service.sync_agent_docs(
+            created["id"],
+            owner_id=current_user["id"],
+            is_admin=is_admin,
+            fetch_remote=False,
+        )
+        created = sync_res["agent"] or created
+        if body.sync_remote is not False and not in_pytest and created.get("doc_urls"):
+            _spawn_telemetry_task(
+                agents_service.sync_agent_docs(
+                    created["id"],
+                    owner_id=current_user["id"],
+                    is_admin=is_admin,
+                    fetch_remote=True,
+                )
+            )
+
+    return {"ok": True, "agent": created}
+
+
+@app.put("/api/agents/{agent_id}")
+async def api_update_hub_agent(
+    agent_id: str,
+    body: UpdateHubAgentRequest,
+    current_user: dict[str, Any] = Depends(auth.get_current_user),
+):
+    is_admin = str(current_user.get("role") or "").strip().lower() == "admin"
+    existing = await database.get_hub_agent(agent_id, owner_id=current_user["id"])
+    if not existing:
+        raise HTTPException(status_code=404, detail="Контекстный агент не найден.")
+
+    eff_mode = (
+        str(body.mcp_mode).strip().lower()
+        if body.mcp_mode is not None
+        else str(existing.get("mcp_mode") or "none")
+    )
+    eff_urls = list(body.doc_urls) if body.doc_urls is not None else list(existing.get("doc_urls") or [])
+    _validate_agent_request_security(
+        doc_urls=eff_urls,
+        mcp_mode=eff_mode,
+        mcp_config=body.mcp_config,
+        is_admin=is_admin,
+    )
+
+    try:
+        updated = await database.update_hub_agent(
+            agent_id,
+            owner_id=current_user["id"],
+            name=body.name,
+            slug=body.slug,
+            icon=body.icon,
+            description=body.description,
+            system_prompt=body.system_prompt,
+            doc_urls=body.doc_urls if body.doc_urls is not None else database._UNSET_FIELD,
+            manual_docs_md=body.manual_docs_md,
+            mcp_mode=body.mcp_mode,
+            mcp_config=body.mcp_config if body.mcp_config is not None else database._UNSET_FIELD,
+            keep_existing_mcp_secrets=True,
+            auto_sync_hours=body.auto_sync_hours,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    if not updated:
+        raise HTTPException(status_code=404, detail="Контекстный агент не найден.")
+
+    if body.manual_docs_md is not None:
+        sync_res = await agents_service.sync_agent_docs(
+            agent_id,
+            owner_id=current_user["id"],
+            is_admin=is_admin,
+            fetch_remote=False,
+        )
+        updated = sync_res["agent"] or updated
+
+    return {"ok": True, "agent": updated}
+
+
+@app.delete("/api/agents/{agent_id}")
+async def api_delete_hub_agent(
+    agent_id: str,
+    current_user: dict[str, Any] = Depends(auth.get_current_user),
+):
+    deleted = await database.delete_hub_agent(agent_id, owner_id=current_user["id"])
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Контекстный агент не найден.")
+    return {"ok": True, "deleted_id": agent_id}
+
+
+@app.post("/api/agents/{agent_id}/sync")
+async def api_sync_hub_agent(
+    agent_id: str,
+    current_user: dict[str, Any] = Depends(auth.get_current_user),
+):
+    is_admin = str(current_user.get("role") or "").strip().lower() == "admin"
+    existing = await database.get_hub_agent(agent_id, owner_id=current_user["id"])
+    if not existing:
+        raise HTTPException(status_code=404, detail="Контекстный агент не найден.")
+    try:
+        res = await agents_service.sync_agent_docs(
+            agent_id,
+            owner_id=current_user["id"],
+            is_admin=is_admin,
+            fetch_remote=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"ok": True, **res}
+
+
+@app.post("/api/agents/{agent_id}/search")
+async def api_search_hub_agent(
+    agent_id: str,
+    body: SearchHubAgentRequest,
+    current_user: dict[str, Any] = Depends(auth.get_current_user),
+):
+    existing = await database.get_hub_agent(agent_id, owner_id=current_user["id"])
+    if not existing:
+        raise HTTPException(status_code=404, detail="Контекстный агент не найден.")
+    query = str(body.query or "").strip()
+    if not query:
+        return {"ok": True, "query": "", "results": []}
+    results = await database.search_hub_agent_doc_chunks(
+        [agent_id], query, limit=max(1, min(20, int(body.limit or 6)))
+    )
+    return {"ok": True, "query": query, "results": results}
+
+
+@app.patch("/api/chats/{chat_id}/agents")
+async def api_patch_chat_agents(
+    chat_id: str,
+    body: PatchChatAgentsRequest,
+    current_user: dict[str, Any] = Depends(auth.get_current_user),
+):
+    is_admin = current_user.get("role") == "admin"
+    existing = await database.get_chat(chat_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Чат не найден")
+    allowed, existing_sp = await _get_chat_access_context(existing, current_user)
+    if not allowed:
+        raise HTTPException(status_code=403, detail="Нет доступа к этому диалогу")
+
+    shared_members: Optional[set[str]] = (
+        set(existing_sp.get("member_ids") or []) if existing_sp else None
+    )
+
+    if body.inherit_project or body.agent_ids is None:
+        new_active_arg: Any = None
+    else:
+        owned = await database.get_hub_agents_by_ids(
+            body.agent_ids, owner_id=current_user["id"]
+        )
+        new_active_arg = [a["id"] for a in owned]
+
+    updated = await database.update_chat(chat_id, active_agent_ids=new_active_arg)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Чат не найден")
+
+    updated["is_generating"] = is_chat_generating(chat_id)
+    updated["is_compacting"] = chat_id in COMPACTING_CHATS
+    updated["queue_count"] = len(CHAT_TURN_QUEUES.get(chat_id) or [])
+    updated["queue_paused"] = chat_id in CHAT_QUEUE_PAUSED
+    updated["is_shared_project"] = shared_members is not None
+    updated.pop("compacted_summary", None)
+
+    proj_mem = None
+    if updated.get("kind") == "project" and updated.get("project_name"):
+        sk = database.build_project_memory_scope_key(
+            updated["project_name"],
+            str(updated.get("owner_id") or current_user["id"]),
+            is_shared=(shared_members is not None),
+        )
+        proj_mem = await database.get_project_memory(
+            sk,
+            project_name=updated["project_name"],
+            owner_id=str(updated.get("owner_id") or current_user["id"]),
+        )
+    effective_agents, inherited = await database.resolve_effective_chat_agents(
+        updated,
+        owner_id=current_user["id"],
+        project_memory=proj_mem,
+        include_secret_config=False,
+    )
+
+    await ws_manager.broadcast_for_chat(
+        updated, {"type": "chat_updated", "chat": updated}, shared_member_ids=shared_members
+    )
+    if not is_admin:
+        updated = dict(updated)
+        updated.pop("project_path", None)
+    return {
+        "ok": True,
+        "chat": updated,
+        "effective_agents": effective_agents,
+        "inherited_from_project": inherited,
+    }
 
 
 @app.get("/api/system/storage-health")
@@ -5881,6 +7026,7 @@ async def _execute_chat_compaction(
     if not comp_token:
         async with _get_chat_dispatch_lock(chat_id):
             comp_token = _try_acquire_compaction(chat_id, allow_current_turn_task=from_queue)
+        _cleanup_idle_chat_dispatch_lock(chat_id)
     if not comp_token:
         raise HTTPException(
             status_code=409,
@@ -5959,7 +7105,8 @@ async def _execute_chat_compaction(
         fallback_models = [str(m.get("id") or "") for m in allowed_models
                            if classify_model_family(str(m.get("id") or "")) == "gemini"
                            and not is_codex_model(str(m.get("id") or ""))
-                           and not is_claude_code_model(str(m.get("id") or ""))]
+                           and not is_claude_code_model(str(m.get("id") or ""))
+                           and not is_openrouter_model(str(m.get("id") or ""))]
         fallback_models.sort(
             key=lambda mid: (
                 0 if "flash" in mid.lower() else 1 if "low" in mid.lower() else 2 if "medium" in mid.lower() else 3,
@@ -6148,11 +7295,16 @@ async def _execute_chat_compaction(
                                 preferred_accounts=_sanitize_turn_preferred_accounts(
                                     chosen_item
                                 ),
+                                client_msg_id=str(
+                                    chosen_item.get("client_msg_id") or ""
+                                ).strip()[:64],
                             )
                         )
                         ACTIVE_TURN_TASKS[chat_id] = task
+            _cleanup_idle_chat_dispatch_lock(chat_id)
             if broadcast_after_dequeue:
                 await _broadcast_chat_queue(chat_id, live_chat_after)
+        _cleanup_idle_chat_dispatch_lock(chat_id)
 
 
 @app.post("/api/chats/{chat_id}/compact")
@@ -6353,10 +7505,12 @@ _EXT_MIME_OVERRIDES: dict[str, str] = {
     ".tar": "application/x-tar",
     ".xz": "application/x-xz",
     ".zst": "application/zstd",
+    ".doc": "application/msword",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     ".epub": "application/epub+zip",
+    ".rtf": "application/rtf",
     ".csv": "text/csv; charset=utf-8",
     ".tsv": "text/tab-separated-values; charset=utf-8",
 }
@@ -6364,7 +7518,7 @@ _EXT_MIME_OVERRIDES: dict[str, str] = {
 _FORCE_DOWNLOAD_EXTS = {
     ".apk", ".aab", ".ipa", ".exe", ".msi", ".msix", ".dmg", ".pkg", ".deb", ".rpm", ".appimage",
     ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".iso", ".whl",
-    ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".epub", ".parquet",
+    ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".epub", ".rtf", ".parquet",
 }
 
 
@@ -6590,7 +7744,10 @@ async def api_serve_generated_media(
     parts_low = {p.lower() for p in target.parts}
     if (
         name_low == ".env"
-        or name_low.startswith(".env.")
+        or (
+            name_low.startswith(".env.")
+            and not env_service._is_env_template_filename(name_low)
+        )
         or name_low == ".secret_key"
         or name_low in {
             ".credentials.json",
@@ -6648,7 +7805,17 @@ async def api_serve_generated_media(
                 return ""
         return None
 
+    def _extract_chat_export_cid(cand_target: Path) -> Optional[str]:
+        if _is_within_dir(cand_target, eff_users_root):
+            rp = cand_target.relative_to(eff_users_root).parts
+            if len(rp) >= 5 and rp[1].lower() == "chats" and rp[3].lower() == "exports":
+                return rp[2]
+            if len(rp) == 4 and rp[1].lower() == "chats" and rp[3].lower() == "exports":
+                return ""
+        return None
+
     detected_up_cid = _extract_upload_cid(target)
+    detected_exp_cid = _extract_chat_export_cid(target)
 
     if matched_cli_brain is not None or _is_within_dir(target, app_brain_root):
         in_cli_brain = matched_cli_brain is not None
@@ -6693,6 +7860,16 @@ async def api_serve_generated_media(
             )
             if alt_target is not None:
                 target = alt_target
+
+    elif detected_exp_cid is not None:
+        if not detected_exp_cid:
+            raise HTTPException(status_code=403, detail="Доступ запрещён")
+        exp_chat = await database.get_chat(detected_exp_cid)
+        if not exp_chat:
+            raise HTTPException(status_code=404, detail="Диалог экспорта не найден")
+        allowed_exp, _ = await _get_chat_access_context(exp_chat, current_user)
+        if not allowed_exp:
+            raise HTTPException(status_code=403, detail="Доступ к экспортированному файлу запрещён")
 
     else:
         # Hard block `DATA_DIR` (except legacy test roots when tests place workspaces/shared_projects inside tmp data_dir)
@@ -6858,6 +8035,7 @@ async def _broadcast_project_memory_update(
         "has_passport": bool(memory.get("has_passport")),
         "changelog_count": int(memory.get("changelog_count") or 0),
         "disable_default_guardrails": bool(memory.get("disable_default_guardrails")),
+        "default_agent_ids": list(memory.get("default_agent_ids") or []),
         "updated_at": str(memory.get("updated_at") or ""),
     }
     if resolved_proj.get("is_shared"):
@@ -7228,6 +8406,7 @@ async def api_list_projects(current_user: dict[str, Any] = Depends(auth.get_curr
         p["has_passport"] = bool(minfo.get("has_passport", False))
         p["changelog_count"] = int(minfo.get("changelog_count") or 0)
         p["extra_dirs_count"] = int(minfo.get("extra_dirs_count") or 0) if is_admin else 0
+        p["default_agent_ids"] = list(minfo.get("default_agent_ids") or [])
         eff_p_mode, real_proj_dir = resolved_by_idx.get(p_idx, ("", None))
         if p_idx in host_svcs_by_idx:
             svcs = host_svcs_by_idx[p_idx]
@@ -7317,6 +8496,12 @@ async def api_save_project_memory(
     resolved, scope_key, _ = await _resolve_project_memory_target(
         project_name, current_user
     )
+    valid_default_agents = None
+    if body.default_agent_ids is not None:
+        owned_ags = await database.get_hub_agents_by_ids(
+            body.default_agent_ids, owner_id=current_user["id"]
+        )
+        valid_default_agents = [a["id"] for a in owned_ags]
     memory = await database.save_project_memory(
         scope_key,
         owner_id=current_user["id"],
@@ -7326,6 +8511,7 @@ async def api_save_project_memory(
         passport_file_map=body.passport_file_map,
         changelog=body.changelog,
         disable_default_guardrails=body.disable_default_guardrails,
+        default_agent_ids=valid_default_agents,
     )
     await asyncio.to_thread(
         database.sync_project_rules_file, resolved["path"], memory
@@ -7355,10 +8541,10 @@ async def api_generate_project_memory(
     )
     check_model = pref_model or "gemini-4-carbon-low"
     quota_block = await _enforce_user_turn_quotas(current_user, check_model)
-    if quota_block and active_cgpt and not is_codex_model(check_model) and not is_claude_code_model(check_model):
+    if quota_block and active_cgpt and not is_codex_model(check_model) and not is_claude_code_model(check_model) and not is_openrouter_model(check_model):
         pref_model = codex_engine.pick_fast_codex_utility_model(active_cgpt, pref_model)
         quota_block = await _enforce_user_turn_quotas(current_user, pref_model)
-    if quota_block and active_claude and not is_claude_code_model(pref_model or check_model):
+    if quota_block and active_claude and not is_claude_code_model(pref_model or check_model) and not is_openrouter_model(pref_model or check_model):
         pref_model = claude_engine.pick_fast_claude_utility_model(active_claude, pref_model)
         quota_block = await _enforce_user_turn_quotas(current_user, pref_model)
     if quota_block:
@@ -7609,6 +8795,7 @@ async def api_get_project_settings(
         "extra_dirs": list(mem.get("extra_dirs") or []),
         "migrated_from_paths": list(mem.get("migrated_from_paths") or []),
         "disable_default_guardrails": bool(mem.get("disable_default_guardrails")),
+        "default_agent_ids": list(mem.get("default_agent_ids") or []),
         "host_services": services,
         "host_services_summary": _summarize_host_services_list(services),
     }
@@ -7639,12 +8826,20 @@ async def api_update_project_settings(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+    valid_default_agents = None
+    if body.default_agent_ids is not None:
+        owned_ags = await database.get_hub_agents_by_ids(
+            body.default_agent_ids, owner_id=admin_user["id"]
+        )
+        valid_default_agents = [a["id"] for a in owned_ags]
+
     saved_mem = await database.save_project_memory(
         scope_key,
         owner_id=admin_user["id"],
         project_name=resolved["name"],
         extra_dirs=[str(p) for p in validated_dirs],
         disable_default_guardrails=body.disable_default_guardrails,
+        default_agent_ids=valid_default_agents,
     )
     await _broadcast_project_memory_update(resolved, admin_user["id"], saved_mem)
     return {
@@ -7653,6 +8848,35 @@ async def api_update_project_settings(
         "extra_dirs": list(saved_mem.get("extra_dirs") or []),
         "migrated_from_paths": list(saved_mem.get("migrated_from_paths") or []),
         "disable_default_guardrails": bool(saved_mem.get("disable_default_guardrails")),
+        "default_agent_ids": list(saved_mem.get("default_agent_ids") or []),
+    }
+
+
+@app.put("/api/projects/{project_name}/agents")
+async def api_update_project_default_agents(
+    project_name: str,
+    body: UpdateProjectAgentsRequest,
+    current_user: dict[str, Any] = Depends(auth.get_current_user),
+):
+    resolved, scope_key, _ = await _resolve_project_memory_target(
+        project_name, current_user
+    )
+    owned_ags = await database.get_hub_agents_by_ids(
+        body.default_agent_ids, owner_id=current_user["id"]
+    )
+    valid_ids = [a["id"] for a in owned_ags]
+    saved_mem = await database.save_project_memory(
+        scope_key,
+        owner_id=current_user["id"],
+        project_name=resolved["name"],
+        default_agent_ids=valid_ids,
+    )
+    await _broadcast_project_memory_update(resolved, current_user["id"], saved_mem)
+    return {
+        "ok": True,
+        "project_name": resolved["name"],
+        "default_agent_ids": list(saved_mem.get("default_agent_ids") or []),
+        "memory": saved_mem,
     }
 
 
@@ -7667,13 +8891,56 @@ async def _is_gdrive_env_vault_active_for_user(user_id: str) -> bool:
         return False
 
 
+async def _resolve_project_env_target(
+    project_name: str,
+    current_user: dict[str, Any],
+    *,
+    require_write: bool = False,
+) -> tuple[dict[str, Any], bool, bool]:
+    is_admin = current_user.get("role") == "admin"
+    if project_name.strip().lower() == "antigravity_hub" and not is_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Доступ к системному .env сервера разрешён только администратору",
+        )
+    resolved, _, is_shared = await _resolve_project_memory_target(
+        project_name, current_user
+    )
+    proj_dir = Path(resolved["path"]).resolve()
+    if (
+        bool(resolved.get("is_self_hub")) or env_service.is_self_hub_project(proj_dir)
+    ) and not is_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Доступ к системному .env сервера разрешён только администратору",
+        )
+    can_edit = bool(is_admin or _max_rank_for_user(current_user) >= 1)
+    if require_write and not can_edit:
+        raise HTTPException(
+            status_code=403,
+            detail="Недостаточно прав: для вашего профиля установлен режим «Только чтение»",
+        )
+    return resolved, is_shared, can_edit
+
+
 async def _build_project_env_response(
     resolved: dict[str, Any],
-    admin_user: dict[str, Any],
+    current_user: dict[str, Any],
     rel_file: str = ".env",
+    *,
+    is_shared: bool = False,
+    can_edit: bool = True,
 ) -> dict[str, Any]:
     proj_dir = Path(resolved["path"]).resolve()
-    vault_active = await _is_gdrive_env_vault_active_for_user(admin_user["id"])
+    is_admin = current_user.get("role") == "admin"
+    vault_uid = (
+        str(current_user.get("id") or "admin")
+        if is_admin
+        else ("admin" if is_shared else str(current_user.get("id") or ""))
+    )
+    vault_active = (
+        await _is_gdrive_env_vault_active_for_user(vault_uid) if vault_uid else False
+    )
     try:
         env_state = await asyncio.to_thread(
             env_service.read_project_env_state,
@@ -7688,6 +8955,7 @@ async def _build_project_env_response(
     return {
         "ok": True,
         "project_name": resolved["name"],
+        "can_edit": bool(can_edit),
         **env_state,
     }
 
@@ -7696,20 +8964,26 @@ async def _build_project_env_response(
 async def api_get_project_env(
     project_name: str,
     file: str = Query(default=".env"),
-    admin_user: dict[str, Any] = Depends(auth.require_admin),
+    current_user: dict[str, Any] = Depends(auth.get_current_user),
 ):
-    resolved, _, _ = await _resolve_project_memory_target(project_name, admin_user)
+    resolved, is_shared, can_edit = await _resolve_project_env_target(
+        project_name, current_user, require_write=False
+    )
     eff_file = file if isinstance(file, str) and file.strip() else ".env"
-    return await _build_project_env_response(resolved, admin_user, eff_file)
+    return await _build_project_env_response(
+        resolved, current_user, eff_file, is_shared=is_shared, can_edit=can_edit
+    )
 
 
 @app.put("/api/projects/{project_name}/env")
 async def api_update_project_env(
     project_name: str,
     body: UpdateProjectEnvRequest,
-    admin_user: dict[str, Any] = Depends(auth.require_admin),
+    current_user: dict[str, Any] = Depends(auth.get_current_user),
 ):
-    resolved, _, is_shared = await _resolve_project_memory_target(project_name, admin_user)
+    resolved, is_shared, can_edit = await _resolve_project_env_target(
+        project_name, current_user, require_write=True
+    )
     proj_dir = Path(resolved["path"]).resolve()
     try:
         saved = await asyncio.to_thread(
@@ -7728,11 +9002,17 @@ async def api_update_project_env(
         raise HTTPException(status_code=400, detail=str(exc))
 
     _notify_gdrive_change_for_user(
-        admin_user,
+        current_user,
         f"project_env:{resolved['name']}",
         is_shared=is_shared,
     )
-    resp = await _build_project_env_response(resolved, admin_user, saved["active_file"])
+    resp = await _build_project_env_response(
+        resolved,
+        current_user,
+        saved["active_file"],
+        is_shared=is_shared,
+        can_edit=can_edit,
+    )
     resp["gitignore_updated"] = bool(saved.get("gitignore_updated"))
     return resp
 
@@ -7741,9 +9021,11 @@ async def api_update_project_env(
 async def api_sync_project_env_example(
     project_name: str,
     body: SyncProjectEnvExampleRequest,
-    admin_user: dict[str, Any] = Depends(auth.require_admin),
+    current_user: dict[str, Any] = Depends(auth.get_current_user),
 ):
-    resolved, _, is_shared = await _resolve_project_memory_target(project_name, admin_user)
+    resolved, is_shared, can_edit = await _resolve_project_env_target(
+        project_name, current_user, require_write=True
+    )
     proj_dir = Path(resolved["path"]).resolve()
     try:
         sync_res = await asyncio.to_thread(
@@ -7760,11 +9042,17 @@ async def api_sync_project_env_example(
 
     if body.direction == "import_missing":
         _notify_gdrive_change_for_user(
-            admin_user,
+            current_user,
             f"project_env:{resolved['name']}",
             is_shared=is_shared,
         )
-    resp = await _build_project_env_response(resolved, admin_user, sync_res["active_file"])
+    resp = await _build_project_env_response(
+        resolved,
+        current_user,
+        sync_res["active_file"],
+        is_shared=is_shared,
+        can_edit=can_edit,
+    )
     resp["sync_result"] = sync_res
     return resp
 
@@ -9373,7 +10661,7 @@ async def _resolve_allowed_referenced_chats(
                 "scope": scope,
             }
         )
-        if len(allowed_list) >= 3:
+        if len(allowed_list) >= MAX_REFERENCED_CHATS:
             break
     return allowed_list
 
@@ -9454,6 +10742,9 @@ async def _apply_turn_preferred_accounts(
     return chat
 
 
+_LIVE_CANCEL_META: dict[str, dict[str, Any]] = {}
+
+
 async def _run_turn_task(
     *,
     chat_id: str,
@@ -9469,13 +10760,16 @@ async def _run_turn_task(
     live_session_id: str = "",
     tts_voice: str = "",
     tts_rate: str = "",
+    replace_cancelled_live_turn: bool = False,
     resume_message_id: Optional[int] = None,
     handoff_meta: Optional[dict[str, Any]] = None,
     hq_return_source: Optional[dict[str, Any]] = None,
     hq_return_sources: Optional[list[dict[str, Any]]] = None,
     preferred_accounts: Optional[dict[str, str]] = None,
+    client_msg_id: str = "",
 ) -> None:
     cur_hq_return_sources = hq_return_sources
+    cur_client_msg_id = str(client_msg_id or "").strip()[:64]
     cur_kind = initial_kind or "message"
     cur_prompt = prompt
     cur_attachments = attachments
@@ -9490,6 +10784,7 @@ async def _run_turn_task(
     cur_live_session_id = str(live_session_id or "")
     cur_tts_voice = str(tts_voice or "")
     cur_tts_rate = str(tts_rate or "")
+    cur_replace_cancelled_live = bool(replace_cancelled_live_turn)
     cur_resume_msg_id: Optional[int] = (
         int(resume_message_id) if resume_message_id is not None else None
     )
@@ -9549,17 +10844,20 @@ async def _run_turn_task(
                     live_session_id=cur_live_session_id,
                     tts_voice=cur_tts_voice,
                     tts_rate=cur_tts_rate,
+                    replace_cancelled_live_turn=cur_replace_cancelled_live,
                     resume_message_id=cur_resume_msg_id,
                     handoff_meta=cur_handoff_meta,
                     hq_return_source=cur_hq_return_source,
                     hq_return_sources=cur_hq_return_sources,
                     preferred_accounts=cur_pref_accounts,
+                    client_msg_id=cur_client_msg_id,
                 )
             cur_resume_msg_id = None
             cur_handoff_meta = None
             cur_hq_return_source = None
             cur_hq_return_sources = None
             cur_pref_accounts = {}
+            cur_client_msg_id = ""
 
             next_item: Optional[dict[str, Any]] = None
             next_user: Optional[dict[str, Any]] = None
@@ -9614,18 +10912,21 @@ async def _run_turn_task(
             cur_live_session_id = str(next_item.get("live_session_id") or "")
             cur_tts_voice = str(next_item.get("tts_voice") or "")
             cur_tts_rate = str(next_item.get("tts_rate") or "")
+            cur_replace_cancelled_live = bool(next_item.get("replace_cancelled_live_turn", False))
             cur_handoff_meta = _sanitize_handoff_meta(next_item.get("handoff_meta"))
             cur_hq_return_source = _sanitize_hq_return_source(
                 next_item.get("hq_return_source")
             )
             cur_hq_return_sources = _sanitize_hq_return_sources(next_item)
             cur_pref_accounts = _sanitize_turn_preferred_accounts(next_item)
+            cur_client_msg_id = str(next_item.get("client_msg_id") or "").strip()[:64]
             cur_user = next_user
     finally:
         cur_t = asyncio.current_task()
         if ACTIVE_TURN_TASKS.get(chat_id) is cur_t:
             ACTIVE_TURN_TASKS.pop(chat_id, None)
             clear_chat_turn(chat_id)
+        _cleanup_idle_chat_dispatch_lock(chat_id)
 
 
 async def _maybe_generate_live_outline_title_task(
@@ -9702,21 +11003,40 @@ async def _run_turn_task_inner(
     live_session_id: str = "",
     tts_voice: str = "",
     tts_rate: str = "",
+    replace_cancelled_live_turn: bool = False,
     resume_message_id: Optional[int] = None,
     handoff_meta: Optional[dict[str, Any]] = None,
     hq_return_source: Optional[dict[str, Any]] = None,
     hq_return_sources: Optional[list[dict[str, Any]]] = None,
     preferred_accounts: Optional[dict[str, str]] = None,
+    client_msg_id: str = "",
 ) -> None:
+    clean_client_msg_id = str(client_msg_id or "").strip()[:64]
     sources = _sanitize_hq_return_sources({"hq_return_source": hq_return_source, "hq_return_sources": hq_return_sources})
     clean_hq_src = sources[0] if sources else None
     tracked_hq_keys = []
     if resume_message_id is None:
+        is_dup_hq = False
         for src in sources:
             if await _is_duplicate_hq_return(chat_id, src, check_queue=False):
-                return
-        if any((chat_id, src["return_uid"]) in _INFLIGHT_HQ_RETURN_UIDS
-               for src in sources if src.get("return_uid")):
+                is_dup_hq = True
+                break
+        if not is_dup_hq and any(
+            (chat_id, src["return_uid"]) in _INFLIGHT_HQ_RETURN_UIDS
+            for src in sources if src.get("return_uid")
+        ):
+            is_dup_hq = True
+        if is_dup_hq:
+            if trigger_user and trigger_user.get("id"):
+                await ws_manager.broadcast_user(
+                    str(trigger_user["id"]),
+                    {
+                        "type": "send_dedup_ack",
+                        "chat_id": chat_id,
+                        "client_msg_id": clean_client_msg_id,
+                        "reason": "duplicate",
+                    },
+                )
             return
         for src in sources:
             if src.get("return_uid"):
@@ -9737,11 +11057,13 @@ async def _run_turn_task_inner(
             live_session_id=live_session_id,
             tts_voice=tts_voice,
             tts_rate=tts_rate,
+            replace_cancelled_live_turn=replace_cancelled_live_turn,
             resume_message_id=resume_message_id,
             handoff_meta=handoff_meta,
             clean_hq_src=clean_hq_src,
             clean_hq_sources=sources,
             preferred_accounts=preferred_accounts,
+            client_msg_id=clean_client_msg_id,
         )
     finally:
         _CHAT_GEN_STARTED_TS_MS.pop(chat_id, None)
@@ -9751,11 +11073,14 @@ async def _run_turn_task_inner(
 
 def _expand_reply_quote_for_turn_prompt(prompt, existing_msgs, chat, target_engine, free_tokens):
     tail = [m for m in existing_msgs if m.get("role") != "system" and m.get("status") != "compacted"][-2:]
-    session_key = {"agy": "agy_conversation_id", "codex": "codex_thread_id", "claude": "claude_session_id"}[target_engine]
+    session_key = {"agy": "agy_conversation_id", "codex": "codex_thread_id", "claude": "claude_session_id"}.get(target_engine, "")
     # A changed account cannot reuse the old native session.
-    account_key = {"agy": "agy", "codex": "codex", "claude": "claude"}[target_engine]
-    changed_account = bool(chat.get(f"preferred_{account_key}_account_id") and
-                           chat.get(f"preferred_{account_key}_account_id") != chat.get(f"{account_key}_account_id"))
+    account_key = {"agy": "agy", "codex": "codex", "claude": "claude"}.get(target_engine, "")
+    changed_account = bool(
+        account_key
+        and chat.get(f"preferred_{account_key}_account_id")
+        and chat.get(f"preferred_{account_key}_account_id") != chat.get(f"{account_key}_account_id")
+    )
     def expand(match):
         attrs = match.group(1)
         if not re.search(r'\bmode="message"', attrs):
@@ -9767,9 +11092,14 @@ def _expand_reply_quote_for_turn_prompt(prompt, existing_msgs, chat, target_engi
         source = next((m for m in existing_msgs if int(m.get("id") or 0) == mid), None)
         if not source:
             return match.group(0)
-        already_live_in_tail = (chat.get(session_key) and chat.get("last_engine") == target_engine
-            and not changed_account and mid > int(chat.get("compacted_up_to_msg_id") or 0)
-            and any(int(m.get("id") or 0) == mid for m in tail))
+        already_live_in_tail = bool(
+            session_key
+            and chat.get(session_key)
+            and chat.get("last_engine") == target_engine
+            and not changed_account
+            and mid > int(chat.get("compacted_up_to_msg_id") or 0)
+            and any(int(m.get("id") or 0) == mid for m in tail)
+        )
         if already_live_in_tail:
             return match.group(0)
         clean = database._strip_injected_prompt_tags(str(source.get("content") or ""))
@@ -9777,6 +11107,26 @@ def _expand_reply_quote_for_turn_prompt(prompt, existing_msgs, chat, target_engi
         clean = clean[:cap].replace("</REPLY_QUOTE>", "[/REPLY_QUOTE]")
         return f"<REPLY_QUOTE{attrs}>\n{clean}\n</REPLY_QUOTE>"
     return re.sub(r"<REPLY_QUOTE\b([^>]*)>[\s\S]*?</REPLY_QUOTE>", expand, prompt, flags=re.I)
+
+
+def _trim_referenced_chat_block_in_memory(block: str, max_chars: int) -> str:
+    text = str(block or "")
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    closing_tag = "</REFERENCED_CHAT>"
+    close_idx = text.rfind(closing_tag)
+    if close_idx >= 0:
+        suffix = "\n...[сокращено по бюджету]\n" + closing_tag
+        if max_chars <= len(closing_tag):
+            return text[:max_chars]
+        if max_chars <= len(suffix):
+            head_len = max(0, max_chars - len("\n" + closing_tag))
+            return text[:head_len].rstrip() + "\n" + closing_tag
+        keep_body = max_chars - len(suffix)
+        return text[:keep_body].rstrip() + suffix
+    return text[:max_chars]
 
 
 async def _run_turn_task_inner_body(
@@ -9793,11 +11143,13 @@ async def _run_turn_task_inner_body(
     live_session_id: str = "",
     tts_voice: str = "",
     tts_rate: str = "",
+    replace_cancelled_live_turn: bool = False,
     resume_message_id: Optional[int] = None,
     handoff_meta: Optional[dict[str, Any]] = None,
     clean_hq_src: Optional[dict[str, Any]] = None,
     clean_hq_sources: Optional[list[dict[str, Any]]] = None,
     preferred_accounts: Optional[dict[str, str]] = None,
+    client_msg_id: str = "",
 ) -> None:
     chat = await database.get_chat(chat_id)
     if not chat:
@@ -9818,6 +11170,7 @@ async def _run_turn_task_inner_body(
 
     resolved_proj_dir: Optional[Path] = None
     resolved_proj_obj: Optional[dict[str, Any]] = None
+    proj_memory: Optional[dict[str, Any]] = None
     proj_scope_key = ""
     proj_owner_id = str(chat.get("owner_id") or trigger_user["id"] or "admin")
     proj_changelog: list[dict[str, Any]] = []
@@ -9906,6 +11259,12 @@ async def _run_turn_task_inner_body(
     all_model_ids = {m["id"] for m in all_models}
     cli_ok = bool(get_cli_auth_status().get("ok", True))
 
+    access_mode = _cap_access_mode_for_user(
+        override_access_mode or chat["access_mode"] or "read_only",
+        chat["kind"],
+        trigger_user,
+    )
+
     raw_model = (override_model or chat["model"] or pick_default_model_id(user_models)).strip()
     if (
         not is_admin
@@ -9914,23 +11273,22 @@ async def _run_turn_task_inner_body(
         and user_model_ids
         and raw_model not in user_model_ids
     ):
-        # In shared project, if admin left an Opus/restricted or personal Codex model on the chat
-        # and guest didn't override, softly fall back to the guest's closest allowed model.
-        raw_model = resolve_active_model_id(raw_model, user_models, cli_online=cli_ok)
+        # Allow any valid openrouter:* model if triggering user has an active OpenRouter key
+        if not (
+            is_valid_openrouter_model_id(raw_model)
+            and await openrouter_service.is_user_openrouter_bridge_active(str(trigger_user["id"]))
+        ):
+            # In shared project, if admin left an Opus/restricted or personal Codex/OpenRouter model on the chat
+            # and guest didn't override, softly fall back to the guest's closest allowed model.
+            raw_model = resolve_active_model_id(raw_model, user_models, cli_online=cli_ok)
 
-    if is_codex_model(raw_model) or is_claude_code_model(raw_model):
+    if is_openrouter_model(raw_model) or is_codex_model(raw_model) or is_claude_code_model(raw_model):
         model = raw_model
     elif cli_ok and all_model_ids and raw_model not in all_model_ids:
         # Deprecated / removed model ID in DB: automatically resolve to closest active model
         model = resolve_active_model_id(raw_model, user_models, cli_online=True)
     else:
         model = raw_model
-
-    access_mode = _cap_access_mode_for_user(
-        override_access_mode or chat["access_mode"] or "read_only",
-        chat["kind"],
-        trigger_user,
-    )
 
     quota_block_reason = await _enforce_user_turn_quotas(trigger_user, model)
     if quota_block_reason:
@@ -9941,20 +11299,7 @@ async def _run_turn_task_inner_body(
         return
 
     # Persist model / access_mode if changed in header.
-    # CRITICAL (v=70): When live_voice=True, `override_model` is an ephemeral turbo override
-    # for this spoken turn ONLY — NEVER overwrite `chat["model"]` in SQLite!
-    if live_voice:
-        if access_mode != chat["access_mode"]:
-            chat = (
-                await database.update_chat(chat_id, access_mode=access_mode)
-                or chat
-            )
-            await ws_manager.broadcast_for_chat(
-                chat,
-                {"type": "chat_updated", "chat": chat},
-                shared_member_ids=shared_members,
-            )
-    elif model != chat["model"] or access_mode != chat["access_mode"]:
+    if model != chat["model"] or access_mode != chat["access_mode"]:
         chat = (
             await database.update_chat(chat_id, model=model, access_mode=access_mode)
             or chat
@@ -10000,7 +11345,7 @@ async def _run_turn_task_inner_body(
                 - agy_engine.estimate_text_tokens(prompt)
                 - 12_000,
             )
-            total_ref_char_budget = max(6_000, min(180_000, int(free_tokens * 2.8)))
+            total_ref_char_budget = max(6_000, min(240_000, int(free_tokens * 2.8)))
             requests = []
             for info in allowed_refs:
                 source = next((src for src in clean_hq_sources if src["chat_id"] == info["id"]), None)
@@ -10010,7 +11355,12 @@ async def _run_turn_task_inner_body(
                     info["id"], scope=info["scope"], max_chars=min(cap, 16_000) if source else cap,
                     exclude_message_id=source["message_id"] if source else None,
                     focus_latest_task_segment=bool(source))
-            digests = [await build_ref(info, src, min(100_000, total_ref_char_budget)) for info, src in requests]
+            init_cap = min(100_000, total_ref_char_budget)
+            digests = list(
+                await asyncio.gather(
+                    *(build_ref(info, src, init_cap) for info, src in requests)
+                )
+            )
             lengths = [len(d["block"]) if d else 0 for d in digests]
             if sum(lengths) > total_ref_char_budget:
                 caps = [0] * len(lengths)
@@ -10024,7 +11374,17 @@ async def _run_turn_task_inner_body(
                         take = min(share, remaining, lengths[i] - caps[i])
                         caps[i] += take
                         remaining -= take
-                digests = [await build_ref(info, src, caps[i]) for i, (info, src) in enumerate(requests)]
+                trimmed_digests = []
+                for i, digest in enumerate(digests):
+                    if not digest or not digest.get("block"):
+                        trimmed_digests.append(digest)
+                        continue
+                    blk = str(digest["block"])
+                    cap_i = max(0, int(caps[i]))
+                    if len(blk) > cap_i:
+                        blk = _trim_referenced_chat_block_in_memory(blk, cap_i)
+                    trimmed_digests.append({**digest, "block": blk})
+                digests = trimmed_digests
             for digest in digests:
                 if digest and digest.get("block"):
                     ref_blocks.append(digest["block"])
@@ -10049,8 +11409,12 @@ async def _run_turn_task_inner_body(
             (saved_agy_acc_id and active_agy_acc_id != saved_agy_acc_id)
             or (
                 not saved_agy_acc_id
-                and not agy_engine.agy_session_db_exists(
-                    effective_agy_conv_id, account_id=active_agy_acc_id
+                and not (
+                    await asyncio.to_thread(
+                        agy_engine.agy_session_db_exists,
+                        effective_agy_conv_id,
+                        account_id=active_agy_acc_id,
+                    )
                 )
             )
         )
@@ -10061,6 +11425,9 @@ async def _run_turn_task_inner_body(
     seed_initial_thinking = ""
     seed_initial_tools: list[dict[str, Any]] = []
     is_continue_turn = False
+    orig_user_prompt = ""
+    orig_user_msg_id = 0
+    prev_status = "error"
 
     if resume_message_id is not None:
         target_msg = await database.get_message_by_id(
@@ -10092,8 +11459,10 @@ async def _run_turn_task_inner_body(
             ),
             None,
         )
+        orig_user_prompt = str((orig_user_msg or {}).get("content") or prompt or "")
+        orig_user_msg_id = int((orig_user_msg or {}).get("id") or 0)
         if orig_user_msg:
-            changelog_user_prompt = str(orig_user_msg.get("content") or prompt or "")
+            changelog_user_prompt = orig_user_prompt
             if not turn_attachments:
                 turn_attachments = list(orig_user_msg.get("attachments") or [])
 
@@ -10141,6 +11510,8 @@ async def _run_turn_task_inner_body(
         turn_prompt = _build_continue_turn_prompt(
             seed_initial_content,
             was_cancelled=(prev_status == "cancelled"),
+            original_user_prompt=orig_user_prompt,
+            has_tool_progress=bool(seed_initial_tools),
         )
         model_family_changed = bool(
             prev_msg_model
@@ -10148,6 +11519,7 @@ async def _run_turn_task_inner_body(
                 classify_model_family(prev_msg_model) != classify_model_family(model)
                 or is_codex_model(prev_msg_model) != is_codex_model(model)
                 or is_claude_code_model(prev_msg_model) != is_claude_code_model(model)
+                or is_openrouter_model(prev_msg_model) != is_openrouter_model(model)
             )
         )
         if model_family_changed or not effective_agy_conv_id:
@@ -10186,6 +11558,9 @@ async def _run_turn_task_inner_body(
         if clean_hq_src:
             user_usage["hq_return_source"] = clean_hq_src
             user_usage["hq_return_sources"] = clean_hq_sources
+        clean_cmid = str(client_msg_id or "").strip()[:64]
+        if clean_cmid:
+            user_usage["client_msg_id"] = clean_cmid
 
         user_msg = await database.add_message(
             chat_id,
@@ -10289,34 +11664,36 @@ async def _run_turn_task_inner_body(
         )
         all_history = existing_msgs + [user_msg]
     allow_hub_or = await openrouter_service.is_user_openrouter_bridge_active(trigger_user["id"])
-    if allow_hub_or:
-        await openrouter_service.sync_user_openrouter_cli_files(trigger_user["id"])
-    if sandbox_service.is_user_sandbox_eligible(trigger_user):
-        turn_docker_status = await check_docker_status()
-        turn_sbx_ready = bool(turn_docker_status.get("sandbox_mcp_ready"))
-        turn_admin_has_docker = bool(exec_mode == "docker")
-        if not turn_admin_has_docker and trigger_user.get("role") == "admin":
-            try:
-                all_sp = await database.list_shared_projects(is_admin=True)
-                turn_admin_has_docker = any(
-                    str(s.get("execution_mode") or "docker").strip().lower() == "docker"
-                    for s in all_sp
-                )
-            except Exception:
-                turn_admin_has_docker = False
-        await asyncio.to_thread(
-            sandbox_service.sync_user_sandbox_cli_files,
-            trigger_user,
-            sandbox_ready=turn_sbx_ready,
-            admin_has_docker_projects=turn_admin_has_docker,
-        )
-    if host_service_manager.is_user_host_eligible(trigger_user):
-        await asyncio.to_thread(
-            host_service_manager.sync_user_host_cli_files,
-            trigger_user,
-        )
+    if not is_openrouter_model(model):
+        if allow_hub_or:
+            await openrouter_service.sync_user_openrouter_cli_files(trigger_user["id"])
+        if sandbox_service.is_user_sandbox_eligible(trigger_user):
+            turn_docker_status = await check_docker_status()
+            turn_sbx_ready = bool(turn_docker_status.get("sandbox_mcp_ready"))
+            turn_admin_has_docker = bool(exec_mode == "docker")
+            if not turn_admin_has_docker and trigger_user.get("role") == "admin":
+                try:
+                    all_sp = await database.list_shared_projects(is_admin=True)
+                    turn_admin_has_docker = any(
+                        str(s.get("execution_mode") or "docker").strip().lower() == "docker"
+                        for s in all_sp
+                    )
+                except Exception:
+                    turn_admin_has_docker = False
+            await asyncio.to_thread(
+                sandbox_service.sync_user_sandbox_cli_files,
+                trigger_user,
+                sandbox_ready=turn_sbx_ready,
+                admin_has_docker_projects=turn_admin_has_docker,
+            )
+        if host_service_manager.is_user_host_eligible(trigger_user):
+            await asyncio.to_thread(
+                host_service_manager.sync_user_host_cli_files,
+                trigger_user,
+            )
     if (
-        not is_claude_code_model(model)
+        not is_openrouter_model(model)
+        and not is_claude_code_model(model)
         and not is_codex_model(model)
         and chat["kind"] == "project"
         and (
@@ -10329,80 +11706,38 @@ async def _run_turn_task_inner_body(
             workspace_mcp.sync_user_files_cli_files,
             trigger_user,
         )
-
-    tts_chunker: Optional[tts_service.LiveSentenceChunker] = None
-    tts_queue: Optional[asyncio.Queue[Optional[str]]] = None
-    tts_worker_task: Optional[asyncio.Task[int]] = None
-    tts_cancelled_notified = False
-    eff_tts_voice = tts_service.resolve_tts_voice(tts_voice)
-    eff_tts_rate = tts_service.normalize_tts_rate(tts_rate or "+15%")
-
-    if live_voice:
-        tts_chunker = tts_service.LiveSentenceChunker(max_total_chars=750)
-        tts_queue = asyncio.Queue()
-
-        async def _tts_sender_worker() -> int:
-            assert tts_queue is not None
-            seq = 0
-            while True:
-                spoken_piece = await tts_queue.get()
-                if spoken_piece is None:
-                    break
-                piece = str(spoken_piece or "").strip()
-                if not piece:
-                    continue
-                try:
-                    mp3_bytes = await tts_service.synthesize_tts_mp3(
-                        piece,
-                        voice=eff_tts_voice,
-                        rate=eff_tts_rate,
-                        already_sanitized=True,
-                    )
-                    if not mp3_bytes:
-                        continue
-                    audio_b64 = base64.b64encode(mp3_bytes).decode("ascii")
-                    await ws_manager.broadcast_user(
-                        trigger_user["id"],
-                        {
-                            "type": "live_tts_chunk",
-                            "chat_id": chat_id,
-                            "message_id": msg_id,
-                            "live_session_id": live_session_id,
-                            "seq": seq,
-                            "mime": "audio/mpeg",
-                            "audio_b64": audio_b64,
-                            "spoken_text": piece,
-                        },
-                    )
-                    seq += 1
-                except asyncio.CancelledError:
-                    raise
-                except Exception as tts_exc:
-                    voice.logger.debug("[live-tts] chunk synthesis skipped: %s", tts_exc)
-            return seq
-
-        tts_worker_task = asyncio.create_task(_tts_sender_worker())
-
-    async def _abort_live_tts() -> None:
-        nonlocal tts_cancelled_notified
-        if not live_voice or tts_cancelled_notified:
-            return
-        tts_cancelled_notified = True
-        if tts_worker_task is not None and not tts_worker_task.done():
-            tts_worker_task.cancel()
-            try:
-                await tts_worker_task
-            except (asyncio.CancelledError, Exception):
-                pass
-        await ws_manager.broadcast_user(
-            trigger_user["id"],
-            {
-                "type": "live_tts_cancelled",
-                "chat_id": chat_id,
-                "message_id": msg_id,
-                "live_session_id": live_session_id,
-            },
+    if (
+        not is_openrouter_model(model)
+        and not is_claude_code_model(model)
+        and not is_codex_model(model)
+        and not live_voice
+    ):
+        await asyncio.to_thread(
+            doc_generator.sync_user_docs_cli_files,
+            trigger_user,
         )
+
+    turn_active_agents, _ = await database.resolve_effective_chat_agents(
+        chat,
+        owner_id=trigger_user["id"],
+        project_memory=proj_memory if chat["kind"] == "project" else None,
+        include_secret_config=False,
+    )
+    if (
+        turn_active_agents
+        and not is_openrouter_model(model)
+        and not is_claude_code_model(model)
+        and not is_codex_model(model)
+        and not live_voice
+    ):
+        await asyncio.to_thread(
+            agents_service.sync_user_agents_cli_files,
+            trigger_user,
+        )
+    if chat_id in active_generations:
+        active_generations[chat_id].active_agent_ids = [
+            str(a["id"]) for a in turn_active_agents if a.get("id")
+        ]
 
     async def _load_current_msg_usage() -> dict[str, Any]:
         cur_m = await database.get_message_by_id(
@@ -10410,9 +11745,18 @@ async def _run_turn_task_inner_body(
         )
         return dict((cur_m or {}).get("usage") or {})
 
-    use_claude_turn = is_claude_code_model(model)
-    use_codex_turn = is_codex_model(model) and not use_claude_turn
-    target_engine = "claude" if use_claude_turn else ("codex" if use_codex_turn else "agy")
+    use_openrouter_turn = is_openrouter_model(model)
+    use_claude_turn = is_claude_code_model(model) and not use_openrouter_turn
+    use_codex_turn = is_codex_model(model) and not use_claude_turn and not use_openrouter_turn
+    target_engine = (
+        "openrouter"
+        if use_openrouter_turn
+        else (
+            "claude"
+            if use_claude_turn
+            else ("codex" if use_codex_turn else "agy")
+        )
+    )
     prev_last_engine = str(chat.get("last_engine") or "agy").strip().lower()
     effective_codex_thread_id = ""
     effective_codex_account_id = ""
@@ -10422,7 +11766,10 @@ async def _run_turn_task_inner_body(
     pref_claude_acc_id = str(chat.get("preferred_claude_account_id") or "")
     pref_codex_acc_id = str(chat.get("preferred_codex_account_id") or "")
 
-    if use_claude_turn:
+    if use_openrouter_turn:
+        # Native OpenRouter agent always seeds directly from `hub.db` (`all_history` + `compacted_summary`).
+        pass
+    elif use_claude_turn:
         # Three-way session bridge: resume native Claude session if this tab's resolved Claude account matches.
         saved_cl_sid = str(chat.get("claude_session_id") or "")
         saved_cl_aid = str(chat.get("claude_account_id") or "")
@@ -10462,25 +11809,55 @@ async def _run_turn_task_inner_body(
             if saved_c_tid:
                 await database.update_chat(chat_id, codex_thread_id="", codex_account_id="")
     else:
-        # Bidirectional recovery: if the previous turn in this chat ran on ChatGPT (Codex) or Claude Code,
-        # force a fresh Antigravity CLI trajectory seeded with full `hub.db` history!
-        if prev_last_engine in ("codex", "claude") and effective_agy_conv_id:
+        # Bidirectional recovery: if the previous turn in this chat ran on ChatGPT (Codex), Claude Code,
+        # or native OpenRouter agent, force a fresh Antigravity CLI trajectory seeded with full `hub.db` history!
+        if prev_last_engine in ("codex", "claude", "openrouter") and effective_agy_conv_id:
             effective_agy_conv_id = ""
             await database.update_chat(chat_id, agy_conversation_id="")
-        elif is_continue_turn and effective_agy_conv_id:
-            turn_attachments = []
 
-    if not is_continue_turn:
-        reply_ctx = compute_chat_context_stats({**chat, "model": model, "is_generating": False}, existing_msgs)
-        reply_free = max(0, int(reply_ctx.get("max_tokens") or 200_000) - int(reply_ctx.get("used_tokens") or 0)
-                         - agy_engine.estimate_text_tokens(turn_prompt) - 12_000)
-        reply_chat = {**chat, "last_engine": prev_last_engine,
-                      "agy_conversation_id": effective_agy_conv_id,
-                      "codex_thread_id": effective_codex_thread_id,
-                      "claude_session_id": effective_claude_session_id}
-        if model != prev_chat_model:
-            reply_chat["last_engine"] = ""
-        turn_prompt = _expand_reply_quote_for_turn_prompt(turn_prompt, existing_msgs, reply_chat, target_engine, reply_free)
+    reply_source_msgs = (
+        (
+            [m for m in existing_msgs if int(m.get("id") or 0) < orig_user_msg_id]
+            if orig_user_msg_id > 0
+            else existing_msgs[:-1]
+        )
+        if is_continue_turn
+        else existing_msgs
+    )
+    reply_base_prompt = orig_user_prompt if is_continue_turn else turn_prompt
+    reply_ctx = compute_chat_context_stats(
+        {**chat, "model": model, "is_generating": False}, reply_source_msgs
+    )
+    reply_free = max(
+        0,
+        int(reply_ctx.get("max_tokens") or 200_000)
+        - int(reply_ctx.get("used_tokens") or 0)
+        - agy_engine.estimate_text_tokens(reply_base_prompt)
+        - 12_000,
+    )
+    reply_chat = {
+        **chat,
+        "last_engine": prev_last_engine,
+        "agy_conversation_id": effective_agy_conv_id,
+        "codex_thread_id": effective_codex_thread_id,
+        "claude_session_id": effective_claude_session_id,
+    }
+    if model != prev_chat_model:
+        reply_chat["last_engine"] = ""
+    if is_continue_turn:
+        expanded_orig_prompt = _expand_reply_quote_for_turn_prompt(
+            orig_user_prompt, reply_source_msgs, reply_chat, target_engine, reply_free
+        )
+        turn_prompt = _build_continue_turn_prompt(
+            seed_initial_content,
+            was_cancelled=(prev_status == "cancelled"),
+            original_user_prompt=expanded_orig_prompt,
+            has_tool_progress=bool(seed_initial_tools),
+        )
+    else:
+        turn_prompt = _expand_reply_quote_for_turn_prompt(
+            turn_prompt, existing_msgs, reply_chat, target_engine, reply_free
+        )
 
     if prev_last_engine != target_engine:
         chat = await database.update_chat(chat_id, last_engine=target_engine) or {
@@ -10527,14 +11904,17 @@ async def _run_turn_task_inner_body(
         stream_tools.append(step_obj)
 
     last_checkpoint_mono = time.monotonic()
-    last_checkpoint_sig = (
-        stream_content,
-        stream_thinking,
-        _completed_tools_sig(stream_tools),
-    )
+    last_ckpt_content_len = len(stream_content)
+    last_ckpt_content = stream_content
+    last_ckpt_thinking_len = len(stream_thinking)
+    last_ckpt_thinking = stream_thinking
+    last_ckpt_tools_sig = _completed_tools_sig(stream_tools)
 
     async def _maybe_checkpoint_stream() -> None:
-        nonlocal last_checkpoint_mono, last_checkpoint_sig
+        nonlocal last_checkpoint_mono
+        nonlocal last_ckpt_content_len, last_ckpt_content
+        nonlocal last_ckpt_thinking_len, last_ckpt_thinking
+        nonlocal last_ckpt_tools_sig
         now_m = time.monotonic()
         if (now_m - last_checkpoint_mono) < _STREAM_CHECKPOINT_INTERVAL_SEC:
             return
@@ -10545,17 +11925,29 @@ async def _run_turn_task_inner_body(
         eff_content = snap_content if len(snap_content) > len(stream_content) else stream_content
         eff_thinking = snap_thinking if len(snap_thinking) > len(stream_thinking) else stream_thinking
         eff_tools = list(snap_tools) if len(snap_tools) > len(stream_tools) else list(stream_tools)
-        cur_sig = (eff_content, eff_thinking, _completed_tools_sig(eff_tools))
-        if cur_sig == last_checkpoint_sig:
+        cur_tools_sig = _completed_tools_sig(eff_tools)
+        content_changed = (len(eff_content) != last_ckpt_content_len) or (eff_content != last_ckpt_content)
+        thinking_changed = (len(eff_thinking) != last_ckpt_thinking_len) or (eff_thinking != last_ckpt_thinking)
+        tools_changed = cur_tools_sig != last_ckpt_tools_sig
+        if not (content_changed or thinking_changed or tools_changed):
             return
+        ckpt_kwargs: dict[str, Any] = {}
+        if content_changed:
+            ckpt_kwargs["content"] = eff_content
+        if thinking_changed:
+            ckpt_kwargs["thinking"] = eff_thinking
+        if tools_changed:
+            ckpt_kwargs["tool_calls"] = eff_tools
         try:
-            await database.checkpoint_streaming_message(
-                msg_id,
-                content=eff_content,
-                thinking=eff_thinking,
-                tool_calls=eff_tools,
-            )
-            last_checkpoint_sig = cur_sig
+            await database.checkpoint_streaming_message(msg_id, **ckpt_kwargs)
+            if content_changed:
+                last_ckpt_content_len = len(eff_content)
+                last_ckpt_content = eff_content
+            if thinking_changed:
+                last_ckpt_thinking_len = len(eff_thinking)
+                last_ckpt_thinking = eff_thinking
+            if tools_changed:
+                last_ckpt_tools_sig = cur_tools_sig
             last_checkpoint_mono = now_m
         except Exception as cp_exc:
             logging.getLogger(__name__).debug(
@@ -10587,9 +11979,81 @@ async def _run_turn_task_inner_body(
             shared_member_ids=shared_members,
         )
 
+    pending_text_chunks: list[str] = []
+    pending_text_chars: int = 0
+    pending_text_base_len: int = len(stream_content)
+    pending_text_seq: int = 0
+    first_text_delta_sent: bool = False
+    last_text_delta_sent_mono: float = 0.0
+
+    async def _flush_pending_text_delta() -> None:
+        nonlocal stream_content, pending_text_chars, pending_text_base_len
+        nonlocal pending_text_seq, first_text_delta_sent, last_text_delta_sent_mono
+        if not pending_text_chunks:
+            return
+        batch_str = "".join(pending_text_chunks)
+        base_len = pending_text_base_len
+        seq_to_send = pending_text_seq
+        pending_text_chunks.clear()
+        pending_text_chars = 0
+        pending_text_seq = 0
+        if not batch_str:
+            return
+        stream_content += batch_str
+        pending_text_base_len = len(stream_content)
+        first_text_delta_sent = True
+        last_text_delta_sent_mono = time.monotonic()
+        active_run_obj = active_generations.get(chat_id)
+        if active_run_obj is not None:
+            if len(stream_content) > len(active_run_obj.accumulated_text or ""):
+                active_run_obj.accumulated_text = stream_content
+            if seq_to_send and int(seq_to_send) > int(getattr(active_run_obj, "seq", 0) or 0):
+                active_run_obj.seq = int(seq_to_send)
+        await ws_manager.broadcast_for_chat(
+            chat,
+            {
+                "type": "text_delta",
+                "chat_id": chat_id,
+                "message_id": msg_id,
+                "delta": batch_str,
+                "base_len": base_len,
+                "seq": seq_to_send,
+            },
+            shared_member_ids=shared_members,
+        )
+
     try:
         turn_stream = (
-            stream_claude_turn(
+            stream_openrouter_turn(
+                chat_id=chat_id,
+                kind=chat["kind"],
+                project_name=chat["project_name"],
+                model=model,
+                access_mode=access_mode,
+                prompt=turn_prompt,
+                attachments=turn_attachments,
+                history_messages=all_history,
+                compacted_summary=chat.get("compacted_summary", ""),
+                compacted_up_to_msg_id=int(chat.get("compacted_up_to_msg_id") or 0),
+                user=trigger_user,
+                resolved_project_dir=resolved_proj_dir,
+                execution_mode=exec_mode,
+                chat_title=chat.get("title", ""),
+                project_scope_key=proj_scope_key,
+                project_changelog=proj_changelog,
+                recent_project_chats=recent_proj_chats,
+                prev_chat_updated_at=prev_chat_updated_at,
+                referenced_chat_blocks=ref_blocks,
+                initial_content=seed_initial_content,
+                initial_thinking=seed_initial_thinking,
+                initial_tool_calls=seed_initial_tools,
+                is_continue_turn=is_continue_turn,
+                extra_dirs=turn_extra_dirs or None,
+                active_agents=turn_active_agents or None,
+                **({"disable_default_guardrails": True} if turn_disable_default_guardrails else {}),
+            )
+            if use_openrouter_turn
+            else stream_claude_turn(
                 chat_id=chat_id,
                 kind=chat["kind"],
                 project_name=chat["project_name"],
@@ -10613,12 +12077,12 @@ async def _run_turn_task_inner_body(
                 prev_chat_updated_at=prev_chat_updated_at,
                 referenced_chat_blocks=ref_blocks,
                 allow_hub_openrouter=allow_hub_or,
-                live_voice=live_voice,
                 initial_content=seed_initial_content,
                 initial_thinking=seed_initial_thinking,
                 initial_tool_calls=seed_initial_tools,
                 is_continue_turn=is_continue_turn,
                 extra_dirs=turn_extra_dirs or None,
+                active_agents=turn_active_agents or None,
                 **({"disable_default_guardrails": True} if turn_disable_default_guardrails else {}),
             )
             if use_claude_turn
@@ -10646,12 +12110,12 @@ async def _run_turn_task_inner_body(
                 prev_chat_updated_at=prev_chat_updated_at,
                 referenced_chat_blocks=ref_blocks,
                 allow_hub_openrouter=allow_hub_or,
-                live_voice=live_voice,
                 initial_content=seed_initial_content,
                 initial_thinking=seed_initial_thinking,
                 initial_tool_calls=seed_initial_tools,
                 is_continue_turn=is_continue_turn,
                 extra_dirs=turn_extra_dirs or None,
+                active_agents=turn_active_agents or None,
                 **({"disable_default_guardrails": True} if turn_disable_default_guardrails else {}),
             )
             if use_codex_turn
@@ -10679,12 +12143,12 @@ async def _run_turn_task_inner_body(
                 prev_chat_updated_at=prev_chat_updated_at,
                 referenced_chat_blocks=ref_blocks,
                 allow_hub_openrouter=allow_hub_or,
-                live_voice=live_voice,
                 initial_content=seed_initial_content,
                 initial_thinking=seed_initial_thinking,
                 initial_tool_calls=seed_initial_tools,
                 is_continue_turn=is_continue_turn,
                 extra_dirs=turn_extra_dirs or None,
+                active_agents=turn_active_agents or None,
                 **({"disable_default_guardrails": True} if turn_disable_default_guardrails else {}),
             )
         )
@@ -10744,6 +12208,7 @@ async def _run_turn_task_inner_body(
                 _spawn_telemetry_task(_perform_account_sync(auto=True, open_login=False))
 
             elif etype == "thinking_status":
+                await _flush_pending_text_delta()
                 if not evt.get("active"):
                     await _flush_pending_thinking()
                 await ws_manager.broadcast_for_chat(
@@ -10759,6 +12224,7 @@ async def _run_turn_task_inner_body(
                 )
 
             elif etype == "thinking_update":
+                await _flush_pending_text_delta()
                 stream_thinking = str(evt.get("thinking") or "")
                 now_m = time.monotonic()
                 if (
@@ -10783,6 +12249,7 @@ async def _run_turn_task_inner_body(
                 await _maybe_checkpoint_stream()
 
             elif etype == "tool_step":
+                await _flush_pending_text_delta()
                 await _flush_pending_thinking()
                 compact_step = database.compact_tool_calls_payload([evt["step"]])[0]
                 _upsert_stream_tool_step(compact_step)
@@ -10801,37 +12268,28 @@ async def _run_turn_task_inner_body(
 
             elif etype == "text_delta":
                 await _flush_pending_thinking()
-                delta_str = evt["delta"]
-                stream_content += str(delta_str or "")
-                if live_voice and tts_chunker is not None and tts_queue is not None:
-                    for seg in tts_chunker.push(delta_str):
-                        tts_queue.put_nowait(seg)
-                await ws_manager.broadcast_for_chat(
-                    chat,
-                    {
-                        "type": "text_delta",
-                        "chat_id": chat_id,
-                        "message_id": msg_id,
-                        "delta": delta_str,
-                        "seq": evt.get("seq", 0),
-                    },
-                    shared_member_ids=shared_members,
-                )
+                delta_str = str(evt.get("delta") or "")
+                if delta_str:
+                    if not pending_text_chunks:
+                        pending_text_base_len = len(stream_content)
+                    pending_text_chunks.append(delta_str)
+                    pending_text_chars += len(delta_str)
+                    pending_text_seq = evt.get("seq", 0)
+                    now_m = time.monotonic()
+                    if (
+                        not first_text_delta_sent
+                        or pending_text_chars >= _TEXT_DELTA_COALESCE_MAX_CHARS
+                        or (now_m - last_text_delta_sent_mono) >= _TEXT_DELTA_COALESCE_INTERVAL_SEC
+                    ):
+                        await _flush_pending_text_delta()
                 await _maybe_checkpoint_stream()
 
             elif etype == "done":
+                await _flush_pending_text_delta()
                 await _flush_pending_thinking()
                 model_advisor_service.record_model_turn_health(model, ok=True)
                 if evt.get('agy_conversation_id') and evt.get('agy_account_id'):
                     await database.update_chat(chat_id, agy_conversation_id=evt['agy_conversation_id'], agy_account_id=evt['agy_account_id'])
-                if live_voice and tts_chunker is not None and tts_queue is not None:
-                    # Fallback if stream produced final content without text_delta events
-                    if tts_chunker.chunk_index == 0 and not tts_chunker._text_buf and evt.get("content"):
-                        for seg in tts_chunker.push(str(evt["content"])):
-                            tts_queue.put_nowait(seg)
-                    for seg in tts_chunker.flush():
-                        tts_queue.put_nowait(seg)
-                    tts_queue.put_nowait(None)
 
                 prev_db_usage = await _load_current_msg_usage()
                 merged_done_usage = merge_assistant_usage(
@@ -10850,7 +12308,7 @@ async def _run_turn_task_inner_body(
                 )
                 terminal_saved = True
                 chat_done_kwargs: dict[str, Any] = {
-                    "last_engine": "claude" if use_claude_turn else ("codex" if use_codex_turn else "agy"),
+                    "last_engine": target_engine,
                     "touch_updated_at": True,
                 }
                 if use_claude_turn and evt.get("claude_session_id"):
@@ -10888,33 +12346,12 @@ async def _run_turn_task_inner_body(
                     "chat": updated_chat,
                     "context_stats": ctx_stats,
                 }
-                if live_voice:
-                    turn_done_payload["live_tts_pending"] = True
                 await ws_manager.broadcast_for_chat(
                     chat,
                     turn_done_payload,
                     shared_member_ids=shared_members,
                 )
                 _spawn_telemetry_task(_dispatch_turn_webpush(chat, "turn_done", saved))
-                if live_voice and tts_worker_task is not None:
-                    sent_tts_chunks = 0
-                    try:
-                        sent_tts_chunks = await asyncio.wait_for(tts_worker_task, timeout=20.0)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        if not tts_worker_task.done():
-                            tts_worker_task.cancel()
-                    await ws_manager.broadcast_user(
-                        trigger_user["id"],
-                        {
-                            "type": "live_tts_done",
-                            "chat_id": chat_id,
-                            "message_id": msg_id,
-                            "live_session_id": live_session_id,
-                            "total_chunks": sent_tts_chunks,
-                        },
-                    )
                 if (
                     chat.get("kind") == "project"
                     and proj_scope_key
@@ -10981,18 +12418,28 @@ async def _run_turn_task_inner_body(
                     _spawn_telemetry_task(_refresh_and_broadcast_quotas(turn_uid))
 
             elif etype == "cancelled":
+                await _flush_pending_text_delta()
                 await _flush_pending_thinking()
-                await _abort_live_tts()
+                cancel_meta = _LIVE_CANCEL_META.pop(chat_id, None) or {}
                 prev_db_usage = await _load_current_msg_usage()
                 merged_cancel_usage = merge_assistant_usage(
                     prev_db_usage,
                     _attach_turn_duration(evt.get("usage")),
                 )
+                raw_cancel_content = str(evt.get("content") or "")
+                norm_cancel_tools = normalize_interrupted_tool_calls(evt.get("tool_calls"))
+                final_cancel_content = raw_cancel_content
+                if cancel_meta.get("live_barge_in"):
+                    merged_cancel_usage["interrupted_by_voice"] = True
+                    spoken_override = str(cancel_meta.get("spoken_content") or "").strip()
+                    has_code_blocks = ("```" in raw_cancel_content) or ("~~~" in raw_cancel_content)
+                    if spoken_override and not has_code_blocks and not norm_cancel_tools:
+                        final_cancel_content = spoken_override
                 saved = await database.update_message(
                     msg_id,
-                    content=evt.get("content", ""),
+                    content=final_cancel_content,
                     thinking=evt.get("thinking", ""),
-                    tool_calls=normalize_interrupted_tool_calls(evt.get("tool_calls")),
+                    tool_calls=norm_cancel_tools,
                     usage=merged_cancel_usage,
                     status="cancelled",
                 )
@@ -11010,13 +12457,25 @@ async def _run_turn_task_inner_body(
                 )
 
             elif etype == "error":
+                await _flush_pending_text_delta()
                 await _flush_pending_thinking()
-                await _abort_live_tts()
                 err_txt = evt.get("error", "Неизвестная ошибка")
-                model_advisor_service.record_model_turn_health(model, ok=False, error_text=err_txt)
-                if _is_auth_missing_error(err_txt) and not is_gemini_location_unsupported_error(err_txt):
+                if not bool(evt.get("paused_by_round_limit")):
+                    model_advisor_service.record_model_turn_health(model, ok=False, error_text=err_txt)
+                turn_engine = (
+                    "openrouter"
+                    if use_openrouter_turn
+                    else ("claude" if use_claude_turn else ("codex" if use_codex_turn else "agy"))
+                )
+                if (
+                    turn_engine == "agy"
+                    and _is_auth_missing_error(err_txt)
+                    and not is_gemini_location_unsupported_error(err_txt)
+                ):
                     _spawn_telemetry_task(_perform_account_sync(auto=True, open_login=False))
-                extra_hint = build_turn_error_extra_hint(err_txt, is_admin=is_admin)
+                extra_hint = build_turn_error_extra_hint(
+                    err_txt, is_admin=is_admin, engine=turn_engine
+                )
                 partial_content = str(evt.get("content") or "").rstrip()
                 err_block = f"⚠️ **Ошибка:** {err_txt}{extra_hint}"
                 final_err_content = (
@@ -11077,6 +12536,8 @@ async def _run_turn_task_inner_body(
                             min_interval_sec=30.0,
                             on_updated=_broadcast_claude_state_to_user,
                         )
+                elif use_openrouter_turn:
+                    pass
                 else:
                     err_low = (err_txt or "").lower()
                     is_agy_quota_or_cap = (
@@ -11092,7 +12553,6 @@ async def _run_turn_task_inner_body(
                             _refresh_and_broadcast_quotas(err_uid, force_on_quota_error=True)
                         )
     except asyncio.CancelledError:
-        await _abort_live_tts()
         raise
     except Exception as exc:
         if terminal_saved:
@@ -11103,7 +12563,10 @@ async def _run_turn_task_inner_body(
                 exc,
             )
         else:
-            await _abort_live_tts()
+            try:
+                await _flush_pending_text_delta()
+            except Exception:
+                pass
             try:
                 await _flush_pending_thinking()
             except Exception:
@@ -11148,9 +12611,13 @@ async def _run_turn_task_inner_body(
             )
             _spawn_telemetry_task(_dispatch_turn_webpush(chat, "turn_error", saved, str(exc)))
     finally:
+        if pending_text_chunks:
+            try:
+                await _flush_pending_text_delta()
+            except Exception:
+                pass
         _CHAT_GEN_STARTED_TS_MS.pop(chat_id, None)
-        if tts_worker_task is not None and not tts_worker_task.done():
-            tts_worker_task.cancel()
+        _LIVE_CANCEL_META.pop(chat_id, None)
 
 
 @app.websocket("/ws")
@@ -11199,6 +12666,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 chat_id = (data.get("chat_id") or "").strip()
                 prompt = (data.get("prompt") or "").strip()
+                client_msg_id = str(data.get("client_msg_id") or "").strip()[:64]
                 attachments = data.get("attachments") or []
                 referenced_chat_specs = _sanitize_referenced_chat_specs(
                     data.get("referenced_chats"),
@@ -11213,6 +12681,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 live_session_id = str(data.get("live_session_id") or "").strip()[:64]
                 tts_voice = str(data.get("tts_voice") or "").strip()[:64]
                 tts_rate = str(data.get("tts_rate") or "").strip()[:24]
+                replace_cancelled_live_turn = bool(data.get("replace_cancelled_live_turn", False))
                 handoff_meta = _sanitize_handoff_meta(data.get("handoff_meta"))
                 hq_return_source = _sanitize_hq_return_source(
                     data.get("hq_return_source")
@@ -11239,11 +12708,30 @@ async def websocket_endpoint(websocket: WebSocket):
                     )
                     continue
 
+                if client_msg_id and _is_duplicate_client_msg_id(chat_id, client_msg_id):
+                    await websocket.send_json(
+                        {
+                            "type": "send_dedup_ack",
+                            "chat_id": chat_id,
+                            "client_msg_id": client_msg_id,
+                            "reason": "duplicate",
+                        }
+                    )
+                    continue
+
                 duplicate_return = False
                 for source in hq_return_sources:
                     if await _is_duplicate_hq_return(chat_id, source, check_queue=True):
                         duplicate_return = True
                 if duplicate_return:
+                    await websocket.send_json(
+                        {
+                            "type": "send_dedup_ack",
+                            "chat_id": chat_id,
+                            "client_msg_id": client_msg_id,
+                            "reason": "duplicate",
+                        }
+                    )
                     continue
 
                 effective_user_prompt = prompt or (
@@ -11264,6 +12752,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 item = {
                     "id": uuid.uuid4().hex[:10],
                     "chat_id": chat_id,
+                    "client_msg_id": client_msg_id,
                     "kind": "message",
                     "prompt": effective_user_prompt,
                     "attachments": attachments,
@@ -11279,6 +12768,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     "live_session_id": live_session_id,
                     "tts_voice": tts_voice,
                     "tts_rate": tts_rate,
+                    "replace_cancelled_live_turn": replace_cancelled_live_turn,
                     "user_id": fresh_user["id"],
                     "author_name": author_label,
                     "created_at": datetime.now(timezone.utc).isoformat(),
@@ -11312,18 +12802,11 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 send_outcome = "started"
                 async with _get_chat_dispatch_lock(chat_id):
-                    active_turn_task = ACTIVE_TURN_TASKS.get(chat_id)
-                    if (
-                        is_chat_generating(chat_id)
-                        or chat_id in COMPACTING_CHATS
-                        or (active_turn_task is not None and not active_turn_task.done())
-                    ):
-                        _enqueue_with_optional_compact()
-                        send_outcome = "queued"
-                    elif compact_first and not live_voice:
-                        msgs_for_cmp = await database.get_messages(
-                            chat_id, include_thinking=False
-                        )
+                    if client_msg_id and _is_duplicate_client_msg_id(chat_id, client_msg_id):
+                        send_outcome = "duplicate"
+                    else:
+                        if client_msg_id:
+                            _remember_client_msg_id(chat_id, client_msg_id)
                         active_turn_task = ACTIVE_TURN_TASKS.get(chat_id)
                         if (
                             is_chat_generating(chat_id)
@@ -11331,89 +12814,117 @@ async def websocket_endpoint(websocket: WebSocket):
                             or (active_turn_task is not None and not active_turn_task.done())
                         ):
                             _enqueue_with_optional_compact()
-                            send_outcome = "queued_after_cmp_check"
-                        else:
-                            can_cmp = bool(
-                                compute_chat_context_stats(
-                                    {**chat_obj, "is_generating": False}, msgs_for_cmp
-                                ).get("can_compact")
+                            send_outcome = "queued"
+                        elif compact_first and not live_voice:
+                            msgs_for_cmp = await database.get_messages(
+                                chat_id, include_thinking=False
                             )
-                            if can_cmp:
-                                CHAT_TURN_QUEUES.setdefault(chat_id, []).append(item)
-                                CHAT_QUEUE_PAUSED.discard(chat_id)
-                                t_cmp = asyncio.create_task(
-                                    _run_turn_task(
-                                        chat_id=chat_id,
-                                        prompt="Сжатие контекста без потери смысла",
-                                        attachments=[],
-                                        override_model=None,
-                                        override_access_mode=None,
-                                        trigger_user=fresh_user,
-                                        initial_kind="compact",
-                                    )
-                                )
-                                ACTIVE_TURN_TASKS[chat_id] = t_cmp
-                                send_outcome = "started_compact"
+                            active_turn_task = ACTIVE_TURN_TASKS.get(chat_id)
+                            if (
+                                is_chat_generating(chat_id)
+                                or chat_id in COMPACTING_CHATS
+                                or (active_turn_task is not None and not active_turn_task.done())
+                            ):
+                                _enqueue_with_optional_compact()
+                                send_outcome = "queued_after_cmp_check"
                             else:
-                                CHAT_QUEUE_PAUSED.discard(chat_id)
-                                register_chat_turn(
-                                    chat_id,
-                                    user_id=fresh_user["id"],
-                                    project_name=chat_obj.get("project_name", ""),
-                                    chat_title=chat_obj.get("title", ""),
-                                    access_mode=access_mode or chat_obj.get("access_mode", "read_only"),
+                                can_cmp = bool(
+                                    compute_chat_context_stats(
+                                        {**chat_obj, "is_generating": False}, msgs_for_cmp
+                                    ).get("can_compact")
                                 )
-                                t_turn = asyncio.create_task(
-                                    _run_turn_task(
-                                        chat_id=chat_id,
-                                        prompt=effective_user_prompt,
-                                        attachments=attachments,
-                                        override_model=model,
-                                        override_access_mode=access_mode,
-                                        trigger_user=fresh_user,
-                                        referenced_chat_ids=queued_ref_ids,
-                                        referenced_chats=queued_ref_chats,
-                                        live_voice=live_voice,
-                                        live_session_id=live_session_id,
-                                        tts_voice=tts_voice,
-                                        tts_rate=tts_rate,
-                                        handoff_meta=handoff_meta,
-                                        hq_return_source=hq_return_source,
-                                        hq_return_sources=hq_return_sources,
-                                        preferred_accounts=pref_accounts,
+                                if can_cmp:
+                                    CHAT_TURN_QUEUES.setdefault(chat_id, []).append(item)
+                                    CHAT_QUEUE_PAUSED.discard(chat_id)
+                                    t_cmp = asyncio.create_task(
+                                        _run_turn_task(
+                                            chat_id=chat_id,
+                                            prompt="Сжатие контекста без потери смысла",
+                                            attachments=[],
+                                            override_model=None,
+                                            override_access_mode=None,
+                                            trigger_user=fresh_user,
+                                            initial_kind="compact",
+                                        )
                                     )
-                                )
-                                ACTIVE_TURN_TASKS[chat_id] = t_turn
-                    else:
-                        CHAT_QUEUE_PAUSED.discard(chat_id)
-                        register_chat_turn(
-                            chat_id,
-                            user_id=fresh_user["id"],
-                            project_name=chat_obj.get("project_name", ""),
-                            chat_title=chat_obj.get("title", ""),
-                            access_mode=access_mode or chat_obj.get("access_mode", "read_only"),
-                        )
-                        t_turn = asyncio.create_task(
-                            _run_turn_task(
-                                chat_id=chat_id,
-                                prompt=effective_user_prompt,
-                                attachments=attachments,
-                                override_model=model,
-                                override_access_mode=access_mode,
-                                trigger_user=fresh_user,
-                                referenced_chat_ids=queued_ref_ids,
-                                referenced_chats=queued_ref_chats,
-                                live_voice=live_voice,
-                                live_session_id=live_session_id,
-                                tts_voice=tts_voice,
-                                tts_rate=tts_rate,
-                                handoff_meta=handoff_meta,
-                                hq_return_source=hq_return_source,
-                                hq_return_sources=hq_return_sources,
-                                preferred_accounts=pref_accounts,
+                                    ACTIVE_TURN_TASKS[chat_id] = t_cmp
+                                    send_outcome = "started_compact"
+                                else:
+                                    CHAT_QUEUE_PAUSED.discard(chat_id)
+                                    register_chat_turn(
+                                        chat_id,
+                                        user_id=fresh_user["id"],
+                                        project_name=chat_obj.get("project_name", ""),
+                                        chat_title=chat_obj.get("title", ""),
+                                        access_mode=access_mode or chat_obj.get("access_mode", "read_only"),
+                                    )
+                                    t_turn = asyncio.create_task(
+                                        _run_turn_task(
+                                            chat_id=chat_id,
+                                            prompt=effective_user_prompt,
+                                            attachments=attachments,
+                                            override_model=model,
+                                            override_access_mode=access_mode,
+                                            trigger_user=fresh_user,
+                                            referenced_chat_ids=queued_ref_ids,
+                                            referenced_chats=queued_ref_chats,
+                                            live_voice=live_voice,
+                                            live_session_id=live_session_id,
+                                            tts_voice=tts_voice,
+                                            tts_rate=tts_rate,
+                                            replace_cancelled_live_turn=replace_cancelled_live_turn,
+                                            handoff_meta=handoff_meta,
+                                            hq_return_source=hq_return_source,
+                                            hq_return_sources=hq_return_sources,
+                                            preferred_accounts=pref_accounts,
+                                            client_msg_id=client_msg_id,
+                                        )
+                                    )
+                                    ACTIVE_TURN_TASKS[chat_id] = t_turn
+                        else:
+                            CHAT_QUEUE_PAUSED.discard(chat_id)
+                            register_chat_turn(
+                                chat_id,
+                                user_id=fresh_user["id"],
+                                project_name=chat_obj.get("project_name", ""),
+                                chat_title=chat_obj.get("title", ""),
+                                access_mode=access_mode or chat_obj.get("access_mode", "read_only"),
                             )
-                        )
-                        ACTIVE_TURN_TASKS[chat_id] = t_turn
+                            t_turn = asyncio.create_task(
+                                _run_turn_task(
+                                    chat_id=chat_id,
+                                    prompt=effective_user_prompt,
+                                    attachments=attachments,
+                                    override_model=model,
+                                    override_access_mode=access_mode,
+                                    trigger_user=fresh_user,
+                                    referenced_chat_ids=queued_ref_ids,
+                                    referenced_chats=queued_ref_chats,
+                                    live_voice=live_voice,
+                                    live_session_id=live_session_id,
+                                    tts_voice=tts_voice,
+                                    tts_rate=tts_rate,
+                                    replace_cancelled_live_turn=replace_cancelled_live_turn,
+                                    handoff_meta=handoff_meta,
+                                    hq_return_source=hq_return_source,
+                                    hq_return_sources=hq_return_sources,
+                                    preferred_accounts=pref_accounts,
+                                    client_msg_id=client_msg_id,
+                                )
+                            )
+                            ACTIVE_TURN_TASKS[chat_id] = t_turn
+
+                _cleanup_idle_chat_dispatch_lock(chat_id)
+                if send_outcome == "duplicate":
+                    await websocket.send_json(
+                        {
+                            "type": "send_dedup_ack",
+                            "chat_id": chat_id,
+                            "client_msg_id": client_msg_id,
+                            "reason": "duplicate",
+                        }
+                    )
+                    continue
 
                 if send_outcome == "queued":
                     await _broadcast_chat_queue(chat_id, chat_obj)
@@ -11512,6 +13023,9 @@ async def websocket_endpoint(websocket: WebSocket):
                                         live_session_id=str(item.get("live_session_id") or ""),
                                         tts_voice=str(item.get("tts_voice") or ""),
                                         tts_rate=str(item.get("tts_rate") or ""),
+                                        replace_cancelled_live_turn=bool(
+                                            item.get("replace_cancelled_live_turn", False)
+                                        ),
                                         handoff_meta=_sanitize_handoff_meta(
                                             item.get("handoff_meta")
                                         ),
@@ -11522,10 +13036,14 @@ async def websocket_endpoint(websocket: WebSocket):
                                         preferred_accounts=_sanitize_turn_preferred_accounts(
                                             item
                                         ),
+                                        client_msg_id=str(
+                                            item.get("client_msg_id") or ""
+                                        ).strip()[:64],
                                     )
                                 )
                                 ACTIVE_TURN_TASKS[chat_id] = task
 
+                _cleanup_idle_chat_dispatch_lock(chat_id)
                 if rq_broadcast_queue:
                     await _broadcast_chat_queue(chat_id, chat_obj)
                 if rq_ws_error:
@@ -11714,6 +13232,7 @@ async def websocket_endpoint(websocket: WebSocket):
                                 )
                                 ACTIVE_TURN_TASKS[chat_id] = t_resume
 
+                _cleanup_idle_chat_dispatch_lock(chat_id)
                 if continue_err_payload is not None:
                     await websocket.send_json(continue_err_payload)
                     continue
@@ -11726,8 +13245,19 @@ async def websocket_endpoint(websocket: WebSocket):
                     if chat_obj:
                         allowed, _ = await _get_chat_access_context(chat_obj, ws_user)
                         if allowed:
-                            CHAT_QUEUE_PAUSED.add(chat_id)
-                            await _broadcast_chat_queue(chat_id, chat_obj)
+                            live_barge_in = bool(data.get("live_barge_in", False))
+                            live_cont_cancel = bool(data.get("live_continuation_cancel", False))
+                            spoken_content = str(data.get("spoken_content") or "").strip()[:8000]
+                            if live_barge_in or live_cont_cancel:
+                                _LIVE_CANCEL_META[chat_id] = {
+                                    "live_barge_in": live_barge_in,
+                                    "live_continuation_cancel": live_cont_cancel,
+                                    "spoken_content": spoken_content,
+                                    "ts": time.monotonic(),
+                                }
+                            if not live_cont_cancel:
+                                CHAT_QUEUE_PAUSED.add(chat_id)
+                                await _broadcast_chat_queue(chat_id, chat_obj)
                             await cancel_chat_generation(chat_id)
 
     except WebSocketDisconnect:
@@ -11740,7 +13270,13 @@ async def websocket_endpoint(websocket: WebSocket):
 
 @app.websocket("/ws/voice")
 async def voice_websocket_endpoint(websocket: WebSocket):
-    """Dedicated binary PCM 16 kHz streaming voice endpoint with dual-contour live preview + pause commits."""
+    """Dedicated binary PCM 16 kHz streaming voice endpoint.
+
+    - `live_call=True` (or `live_mode="native_audio"`): immediately delegates to the unified
+      ChatGPT Voice engine (`native_live_audio.run_native_voice_websocket`).
+    - `live_call=False`: one-shot microphone dictation (`#voiceBtn`) with local GigaAM/Whisper
+      live preview & pause commits.
+    """
     ws_user = await auth.authenticate_ws_user(websocket)
     if not ws_user:
         await websocket.close(code=4401)
@@ -11754,9 +13290,8 @@ async def voice_websocket_endpoint(websocket: WebSocket):
     engine = "gigaam"
     model_name = "accurate"
     smart_format = True
-    live_call = False
 
-    max_session_samples = 10 * 60 * 16000  # 10 minutes safety cap (extended to 60 min in live_call)
+    max_session_samples = 10 * 60 * 16000  # 10 minutes safety cap for one-shot dictation
     total_received_samples = 0
     samples_since_last_preview = 0
     last_preview_mono = 0.0
@@ -11799,11 +13334,14 @@ async def voice_websocket_endpoint(websocket: WebSocket):
             return active_chunks[0]
         return np.concatenate(active_chunks)
 
-    async def _commit_utterance(seg_pcm: np.ndarray) -> None:
+    async def _commit_utterance(seg_pcm: np.ndarray, *, expected_epoch: Optional[int] = None) -> None:
         nonlocal commit_epoch, pending_commits, used_native_punct, last_model_used
         try:
             async with commit_lock:
-                commit_epoch += 1
+                if expected_epoch is not None and expected_epoch != commit_epoch:
+                    return
+                if expected_epoch is None:
+                    commit_epoch += 1
                 local_engine = "gigaam" if engine == "groq" else engine
                 res = await voice.transcribe_pcm_window(
                     seg_pcm,
@@ -11813,6 +13351,8 @@ async def voice_websocket_endpoint(websocket: WebSocket):
                     is_live=False,
                     allow_groq=False,
                 )
+                if expected_epoch is not None and expected_epoch != commit_epoch:
+                    return
                 seg_txt = str(res.get("text") or "").strip()
                 nat_p = bool(res.get("native_punct", False))
                 used_native_punct = nat_p
@@ -11829,7 +13369,8 @@ async def voice_websocket_endpoint(websocket: WebSocket):
                         )
                     if seg_txt:
                         committed_segments.append(seg_txt)
-                commit_epoch += 1
+                if expected_epoch is None:
+                    commit_epoch += 1
                 if not finishing and not ws_closed:
                     committed_str = voice.join_speech_segments(committed_segments)
                     await safe_send_json(
@@ -11846,76 +13387,8 @@ async def voice_websocket_endpoint(websocket: WebSocket):
         except Exception as exc:
             voice.logger.warning("[voice-ws] utterance commit error: %s", exc)
         finally:
-            pending_commits = max(0, pending_commits - 1)
-
-    async def _emit_live_utterance(
-        seg_pcm: np.ndarray,
-        prior_segs: list[str],
-        *,
-        forced: bool = False,
-    ) -> None:
-        nonlocal commit_epoch, pending_commits, used_native_punct, last_model_used
-        t_utt = time.perf_counter()
-        try:
-            async with commit_lock:
-                commit_epoch += 1
-                seg_txt = ""
-                nat_p = used_native_punct
-                dur_sec = float(seg_pcm.shape[0] / 16000.0) if seg_pcm.size else 0.0
-                seg_rms = (
-                    float(np.sqrt(np.mean(np.square(seg_pcm))))
-                    if seg_pcm.size
-                    else 0.0
-                )
-                min_dur = 0.16 if forced else 0.30
-                min_rms = 0.0012 if forced else 0.0025
-                if dur_sec >= min_dur and seg_rms >= min_rms:
-                    local_engine = "gigaam" if engine == "groq" else engine
-                    res = await voice.transcribe_pcm_window(
-                        seg_pcm,
-                        language=language,
-                        engine=local_engine,
-                        model_name=model_name,
-                        is_live=False,
-                        allow_groq=False,
-                    )
-                    seg_txt = str(res.get("text") or "").strip()
-                    nat_p = bool(res.get("native_punct", nat_p))
-                    used_native_punct = nat_p
-                    if res.get("model"):
-                        last_model_used = str(res["model"])
-
-                raw_joined = voice.join_speech_segments(prior_segs, seg_txt)
-                if raw_joined and smart_format:
-                    final_txt = voice._format_speech_text_sync(
-                        raw_joined,
-                        language=language,
-                        is_partial=False,
-                        native_punct=nat_p,
-                        context_terms=context_terms,
-                    )
-                else:
-                    final_txt = raw_joined.strip()
-
-                commit_epoch += 1
-
-                alnum_chars = re.findall(r"[A-Za-zА-Яа-яЁё0-9]", final_txt)
-                if not finishing and not ws_closed and len(alnum_chars) >= 2:
-                    lat_ms = round((time.perf_counter() - t_utt) * 1000)
-                    await safe_send_json(
-                        {
-                            "type": "live_utterance",
-                            "utterance_id": uuid.uuid4().hex[:8],
-                            "text": final_txt,
-                            "duration_sec": round(dur_sec, 2),
-                            "latency_ms": lat_ms,
-                            "model": last_model_used,
-                        }
-                    )
-        except Exception as exc:
-            voice.logger.warning("[voice-ws] live_utterance error: %s", exc)
-        finally:
-            pending_commits = max(0, pending_commits - 1)
+            if expected_epoch is None:
+                pending_commits = max(0, pending_commits - 1)
 
     async def _preview_loop() -> None:
         nonlocal samples_since_last_preview, last_preview_mono
@@ -11936,7 +13409,6 @@ async def voice_websocket_endpoint(websocket: WebSocket):
             samples_since_last_preview = 0
             last_preview_mono = now_m
 
-            # Cap live preview window to latest 16 seconds
             max_prev_samples = 16 * 16000
             if pcm_cur.shape[0] > max_prev_samples:
                 pcm_cur = pcm_cur[-max_prev_samples:]
@@ -11980,7 +13452,7 @@ async def voice_websocket_endpoint(websocket: WebSocket):
                 }
             )
 
-    preview_task = asyncio.create_task(_preview_loop())
+    preview_task: Optional[asyncio.Task] = None
     try:
         while not ws_closed:
             msg = await websocket.receive()
@@ -12004,9 +13476,29 @@ async def voice_websocket_endpoint(websocket: WebSocket):
                     engine = str(data.get("engine") or "gigaam").strip().lower() or "gigaam"
                     model_name = str(data.get("model") or "accurate").strip().lower() or "accurate"
                     smart_format = bool(data.get("smart_format", True))
-                    live_call = bool(data.get("live_call", False))
-                    if live_call:
-                        max_session_samples = 60 * 60 * 16000  # 60 minutes continuous call cap
+                    is_live_call = bool(data.get("live_call", False))
+                    req_live_mode = str(data.get("live_mode") or "").strip().lower()
+                    if is_live_call or req_live_mode == "native_audio":
+                        req_tier = str(
+                            data.get("voice_model")
+                            or data.get("turbo_model")
+                            or data.get("model_turbo")
+                            or "chatgpt_voice"
+                        ).strip()
+                        await native_live_audio.run_native_voice_websocket(
+                            websocket=websocket,
+                            ws_user=ws_user,
+                            chat_id=str(data.get("chat_id") or "").strip(),
+                            tier_id=req_tier,
+                            voice_override=str(data.get("voice") or "").strip(),
+                            model_override=str(data.get("native_model") or "").strip(),
+                            sample_rate_in=sample_rate,
+                            language=language,
+                            ws_manager=ws_manager,
+                        )
+                        return
+                    if preview_task is None:
+                        preview_task = asyncio.create_task(_preview_loop())
                     proj_name = str(data.get("project_name") or "").strip()
                     if proj_name:
                         context_terms = [proj_name] + [
@@ -12022,12 +13514,8 @@ async def voice_websocket_endpoint(websocket: WebSocket):
                     last_model_used = eff_m
                     used_native_punct = eff_e in ("gigaam", "groq")
                     await safe_send_json(
-                        {"type": "ready", "engine": eff_e, "model": eff_m, "live_call": live_call}
+                        {"type": "ready", "engine": eff_e, "model": eff_m, "live_call": False}
                     )
-                    if live_call:
-                        await safe_send_json(
-                            {"type": "live_call_ready", "engine": eff_e, "model": eff_m}
-                        )
 
                 elif ev_type == "reset_buffer":
                     commit_epoch += 1
@@ -12039,25 +13527,6 @@ async def voice_websocket_endpoint(websocket: WebSocket):
                     trailing_silent_samples = 0
                     samples_since_last_preview = 0
                     await safe_send_json({"type": "buffer_reset"})
-
-                elif ev_type == "flush_utterance":
-                    seg_pcm_now = _snapshot_active_pcm()
-                    prior_now = list(committed_segments)
-                    active_chunks.clear()
-                    groq_chunks.clear()
-                    committed_segments.clear()
-                    active_samples = 0
-                    active_peak_rms = 0.0
-                    trailing_silent_samples = 0
-                    samples_since_last_preview = 0
-                    commit_epoch += 1
-                    if seg_pcm_now.size > 0 or prior_now:
-                        pending_commits += 1
-                        t_fl = asyncio.create_task(
-                            _emit_live_utterance(seg_pcm_now, prior_now, forced=True)
-                        )
-                        bg_tasks.add(t_fl)
-                        t_fl.add_done_callback(bg_tasks.discard)
 
                 elif ev_type == "cancel":
                     finishing = True
@@ -12167,6 +13636,8 @@ async def voice_websocket_endpoint(websocket: WebSocket):
             raw_bytes = msg.get("bytes")
             if not raw_bytes or finishing:
                 continue
+            if preview_task is None:
+                preview_task = asyncio.create_task(_preview_loop())
             even_len = len(raw_bytes) - (len(raw_bytes) % 2)
             if even_len < 2:
                 continue
@@ -12196,8 +13667,8 @@ async def voice_websocket_endpoint(websocket: WebSocket):
             if engine == "groq" and config.GROQ_API_KEY:
                 groq_chunks.append(chunk)
 
-            # Track chunk RMS and consecutive pause duration
             step = 1600  # 100 ms sub-frames
+            # Standard one-shot dictation mode
             for offset in range(0, chunk.shape[0], step):
                 sub = chunk[offset : offset + step]
                 if sub.size == 0:
@@ -12210,82 +13681,42 @@ async def voice_websocket_endpoint(websocket: WebSocket):
                 else:
                     trailing_silent_samples = 0
 
-            # Contour B: Pause-based Utterance Commit / Continuous Live Call Turn-Taking VAD
             if pending_commits == 0 and not finishing:
                 active_dur = active_samples / 16000.0
-                if live_call:
-                    # Continuous hands-free turn-taking VAD:
-                    # >= 0.42s speech + >= 0.78s silence (0.62s if speech >= 2.2s) OR >= 24.0s auto-cut
-                    req_silence_samples = 9920 if active_dur >= 2.2 else 12480
-                    live_pause_ready = (
-                        active_peak_rms >= 0.015
-                        and active_dur >= 0.42
-                        and trailing_silent_samples >= req_silence_samples
-                    )
-                    live_overflow_ready = (
-                        active_peak_rms >= 0.015 and active_dur >= 24.0
-                    )
-                    if live_pause_ready or live_overflow_ready:
-                        full_act = _snapshot_active_pcm()
-                        if live_pause_ready:
-                            # Trim excess trailing silence while keeping ~250ms natural tail
-                            trim_samples = max(0, trailing_silent_samples - 4000)
-                            cut_end = max(3200, full_act.shape[0] - trim_samples)
-                            seg_pcm = full_act[:cut_end].copy()
-                        else:
-                            seg_pcm = full_act.copy()
+                pause_ready = (
+                    active_peak_rms >= 0.018
+                    and active_dur >= 2.0
+                    and trailing_silent_samples >= 8800  # 550 ms at 16 kHz
+                )
+                overflow_ready = active_dur > 14.5
+                if pause_ready or overflow_ready:
+                    full_act = _snapshot_active_pcm()
+                    if pause_ready:
+                        cut_end = max(3200, full_act.shape[0] - 4800)
+                        seg_pcm = full_act[:cut_end].copy()
+                        tail_keep = full_act[-1600:].copy()
+                    else:
+                        search_from = max(32000, full_act.shape[0] - 32000)
+                        best_cut = full_act.shape[0] - 1600
+                        best_r = 999.0
+                        for pos in range(search_from, full_act.shape[0] - 1600, 800):
+                            w = full_act[pos : pos + 800]
+                            r = float(np.sqrt(np.mean(np.square(w))))
+                            if r < best_r:
+                                best_r = r
+                                best_cut = pos + 400
+                        seg_pcm = full_act[:best_cut].copy()
+                        tail_keep = full_act[max(0, best_cut - 1600) :].copy()
 
-                        prior_segs = list(committed_segments)
-                        committed_segments.clear()
-                        groq_chunks.clear()
-                        active_chunks = []
-                        active_samples = 0
-                        active_peak_rms = 0.0
-                        trailing_silent_samples = 0
-                        samples_since_last_preview = 0
-                        pending_commits += 1
-                        t_lu = asyncio.create_task(
-                            _emit_live_utterance(seg_pcm, prior_segs, forced=False)
-                        )
-                        bg_tasks.add(t_lu)
-                        t_lu.add_done_callback(bg_tasks.discard)
-                else:
-                    pause_ready = (
-                        active_peak_rms >= 0.018
-                        and active_dur >= 2.0
-                        and trailing_silent_samples >= 8800  # 550 ms at 16 kHz
-                    )
-                    overflow_ready = active_dur > 14.5
-                    if pause_ready or overflow_ready:
-                        full_act = _snapshot_active_pcm()
-                        if pause_ready:
-                            # Keep ~250 ms of trailing silence on the utterance and 100 ms silence tail for next word
-                            cut_end = max(3200, full_act.shape[0] - 4800)
-                            seg_pcm = full_act[:cut_end].copy()
-                            tail_keep = full_act[-1600:].copy()
-                        else:
-                            # Cut at minimum-energy point in the last 2 seconds
-                            search_from = max(32000, full_act.shape[0] - 32000)
-                            best_cut = full_act.shape[0] - 1600
-                            best_r = 999.0
-                            for pos in range(search_from, full_act.shape[0] - 1600, 800):
-                                w = full_act[pos : pos + 800]
-                                r = float(np.sqrt(np.mean(np.square(w))))
-                                if r < best_r:
-                                    best_r = r
-                                    best_cut = pos + 400
-                            seg_pcm = full_act[:best_cut].copy()
-                            tail_keep = full_act[max(0, best_cut - 1600) :].copy()
-
-                        active_chunks = [tail_keep] if tail_keep.size else []
-                        active_samples = int(tail_keep.shape[0])
-                        active_peak_rms = 0.0
-                        trailing_silent_samples = 0
-                        samples_since_last_preview = 0
-                        pending_commits += 1
-                        t_c = asyncio.create_task(_commit_utterance(seg_pcm))
-                        bg_tasks.add(t_c)
-                        t_c.add_done_callback(bg_tasks.discard)
+                    active_chunks = [tail_keep] if tail_keep.size else []
+                    active_samples = int(tail_keep.shape[0])
+                    active_peak_rms = 0.0
+                    trailing_silent_samples = 0
+                    samples_since_last_preview = 0
+                    pending_commits += 1
+                    t_c = asyncio.create_task(_commit_utterance(seg_pcm))
+                    bg_tasks.add(t_c)
+                    t_c.add_done_callback(bg_tasks.discard)
 
     except WebSocketDisconnect:
         ws_closed = True
@@ -12295,7 +13726,8 @@ async def voice_websocket_endpoint(websocket: WebSocket):
     finally:
         finishing = True
         ws_closed = True
-        preview_task.cancel()
+        if preview_task is not None:
+            preview_task.cancel()
         for t in list(bg_tasks):
             t.cancel()
 

@@ -242,7 +242,7 @@ Write-Ok "Образ $ImageTag успешно собран"
 
 # 5. Smoke-test container
 Write-Step "Проверка контейнера песочницы (UID, языки, 0% GPU)..."
-$smokeCmd = 'id && node -v && pnpm -v && python3 -c ''import sys, openpyxl, requests, bs4, yaml; print(sys.version_info[:2])'' && rustc --version && git --version && echo GPU=$NVIDIA_VISIBLE_DEVICES'
+$smokeCmd = 'id && node -v && pnpm -v && python3 -c ''import sys, openpyxl, requests, bs4, yaml; print(sys.version_info[:2])'' && pytest --version && rustc --version && git --version && git config --system --get-all safe.directory && echo GPU=$NVIDIA_VISIBLE_DEVICES'
 & $dockerExe run --rm --user 1000:1000 --cap-drop=ALL --security-opt=no-new-privileges -e NVIDIA_VISIBLE_DEVICES=none -e CUDA_VISIBLE_DEVICES= $ImageTag bash -lc $smokeCmd
 if ($LASTEXITCODE -ne 0) {
     Write-Host "[ОШИБКА] Проверочный запуск контейнера не прошёл!" -ForegroundColor Red

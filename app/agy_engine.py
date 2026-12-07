@@ -14,7 +14,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator, Optional
+from typing import Any, AsyncIterator, Optional, Sequence
 
 from . import config, proxy_router
 from .agy_credentials import create_agy_subprocess_exec, wait_for_turn_launches
@@ -263,6 +263,68 @@ HUB_FILES_DENY_PATTERNS: tuple[str, ...] = (
     *HUB_FILES_WRITE_DENY_PATTERNS,
 )
 
+HUB_DOCS_ALLOW_PATTERNS: tuple[str, ...] = (
+    "call_mcp_tool",
+    "call_mcp_tool(*)",
+    "call_mcp_tool(hub_docs*)",
+    "call_mcp_tool(*hub_docs*)",
+    "mcp(hub_docs/*)",
+    "mcp(hub_docs:*)",
+    "mcp(hub_docs/export_document)",
+    "mcp(hub_docs:export_document)",
+    "export_document",
+    "mcp_hub_docs_*",
+    "mcp__hub_docs__*",
+    "mcp_hub_docs_export_document",
+    "mcp__hub_docs__export_document",
+)
+
+HUB_DOCS_DENY_PATTERNS: tuple[str, ...] = (
+    "mcp(hub_docs/*)",
+    "mcp(hub_docs:*)",
+    "call_mcp_tool(hub_docs*)",
+    "call_mcp_tool(*hub_docs*)",
+    "mcp_hub_docs_*",
+    "mcp__hub_docs__*",
+    "export_document",
+)
+
+HUB_AGENTS_ALLOW_PATTERNS: tuple[str, ...] = (
+    "call_mcp_tool",
+    "call_mcp_tool(*)",
+    "call_mcp_tool(hub_agents*)",
+    "call_mcp_tool(*hub_agents*)",
+    "mcp(hub_agents/*)",
+    "mcp(hub_agents:*)",
+    "mcp(hub_agents/agent_docs_search)",
+    "mcp(hub_agents/agent_docs_read)",
+    "mcp(hub_agents/agent_docs_list_sections)",
+    "mcp(hub_agents/agent_mcp_call)",
+    "mcp(hub_agents:agent_docs_search)",
+    "mcp(hub_agents:agent_docs_read)",
+    "mcp(hub_agents:agent_docs_list_sections)",
+    "mcp(hub_agents:agent_mcp_call)",
+    "agent_docs_search",
+    "agent_docs_read",
+    "agent_docs_list_sections",
+    "agent_mcp_call",
+    "mcp_hub_agents_*",
+    "mcp__hub_agents__*",
+)
+
+HUB_AGENTS_DENY_PATTERNS: tuple[str, ...] = (
+    "mcp(hub_agents/*)",
+    "mcp(hub_agents:*)",
+    "call_mcp_tool(hub_agents*)",
+    "call_mcp_tool(*hub_agents*)",
+    "mcp_hub_agents_*",
+    "mcp__hub_agents__*",
+    "agent_docs_search",
+    "agent_docs_read",
+    "agent_docs_list_sections",
+    "agent_mcp_call",
+)
+
 HOST_SHELL_DENY_PATTERNS: tuple[str, ...] = (
     "command(*)",
     "run_command",
@@ -410,6 +472,8 @@ def _build_subprocess_env(
 
 def classify_model_family(model_id: str) -> str:
     m = (model_id or "").strip().lower()
+    if m.startswith("openrouter:"):
+        return "openrouter"
     if m.startswith("claude-code:"):
         return "claude_code"
     if m.startswith("codex:"):
@@ -1501,6 +1565,7 @@ class ActiveRun:
     scope_key: str = ""
     started_ts: float = field(default_factory=time.monotonic)
     active_files: set[str] = field(default_factory=set)
+    active_agent_ids: list[str] = field(default_factory=list)
     model: str = ""
     engine: str = ""
 
@@ -1605,15 +1670,29 @@ def find_active_turn_for_user(user_id: str, chat_id: str = "") -> Optional[dict[
         caller_family = "claude"
     elif raw_mod_low.startswith("codex:") or raw_eng == "codex":
         caller_family = "gpt"
+    elif raw_mod_low.startswith("openrouter:") or raw_eng == "openrouter":
+        or_slug = raw_mod_low[len("openrouter:") :].strip() if raw_mod_low.startswith("openrouter:") else raw_mod_low
+        if "@" in or_slug:
+            or_slug = or_slug.split("@", 1)[0].strip()
+        or_vendor = or_slug.split("/", 1)[0].strip() if "/" in or_slug else ""
+        if or_vendor == "openai":
+            caller_family = "gpt"
+        elif or_vendor == "google":
+            caller_family = "gemini"
+        elif or_vendor == "anthropic":
+            caller_family = "claude"
+        else:
+            caller_family = or_vendor or "openrouter"
     else:
         fam = classify_model_family(raw_mod)
         caller_family = "claude" if fam == "claude_code" else fam
+    eff_engine = best.engine or ("openrouter" if raw_mod_low.startswith("openrouter:") else "")
     return {
         "chat_id": best.chat_id,
         "chat_title": best.chat_title,
         "project_name": best.project_name,
         "caller_model": best.model,
-        "caller_engine": best.engine,
+        "caller_engine": eff_engine,
         "caller_family": caller_family,
     }
 
@@ -2319,6 +2398,8 @@ def _build_permission_args(
     allow_hub_sandbox: bool = False,
     allow_hub_host: bool = True,
     allow_hub_files: Optional[bool] = None,
+    allow_hub_docs: bool = False,
+    allow_hub_agents: bool = False,
     cli_home_dir: Optional[Path] = None,
     project_dir: Optional[Path] = None,
     extra_dirs: Optional[list[Path]] = None,
@@ -2350,7 +2431,16 @@ def _build_permission_args(
             else allow_hub_files
         )
     )
-    if not allow_hub_openrouter and not eff_sandbox and not eff_host_mcp and not eff_files_mcp:
+    eff_docs_mcp = bool(allow_hub_docs)
+    eff_agents_mcp = bool(allow_hub_agents)
+    if (
+        not allow_hub_openrouter
+        and not eff_sandbox
+        and not eff_host_mcp
+        and not eff_files_mcp
+        and not eff_docs_mcp
+        and not eff_agents_mcp
+    ):
         mcp_allow: list[str] = []
         mcp_deny: list[str] = _dedupe_patterns(
             [
@@ -2359,6 +2449,8 @@ def _build_permission_args(
                 *HUB_SANDBOX_DENY_PATTERNS,
                 *HUB_HOST_DENY_PATTERNS,
                 *HUB_FILES_DENY_PATTERNS,
+                *HUB_DOCS_DENY_PATTERNS,
+                *HUB_AGENTS_DENY_PATTERNS,
             ]
         )
     else:
@@ -2381,6 +2473,14 @@ def _build_permission_args(
             raw_deny.extend(HUB_FILES_WRITE_DENY_PATTERNS)
         else:
             raw_deny.extend(HUB_FILES_DENY_PATTERNS)
+        if eff_docs_mcp:
+            raw_allow.extend(HUB_DOCS_ALLOW_PATTERNS)
+        else:
+            raw_deny.extend(HUB_DOCS_DENY_PATTERNS)
+        if eff_agents_mcp:
+            raw_allow.extend(HUB_AGENTS_ALLOW_PATTERNS)
+        else:
+            raw_deny.extend(HUB_AGENTS_DENY_PATTERNS)
         mcp_allow = _dedupe_patterns(raw_allow)
         mcp_deny = _dedupe_patterns(raw_deny)
 
@@ -2796,6 +2896,32 @@ def get_model_context_window(model_id: str) -> dict[str, Any]:
     based on classify_model_family(model_id).
     """
     raw_low = str(model_id or "").strip().lower()
+    if raw_low.startswith("openrouter:"):
+        or_slug = raw_low[len("openrouter:") :].strip()
+        if "@" in or_slug:
+            or_slug = or_slug.split("@", 1)[0].strip()
+        ctx_len = 128_000
+        try:
+            from .openrouter_service import lookup_cached_catalog_model_sync
+
+            cat_info = lookup_cached_catalog_model_sync(or_slug)
+            if cat_info and int(cat_info.get("context_length") or 0) >= 4096:
+                ctx_len = int(cat_info["context_length"])
+        except Exception:
+            pass
+        k_lbl = (
+            f"{ctx_len // 1000}k"
+            if ctx_len < 1_000_000
+            else f"{ctx_len / 1_000_000:.1f}M".replace(".0M", "M")
+        )
+        return {
+            "family": "openrouter",
+            "max_tokens": ctx_len,
+            "hard_max_tokens": ctx_len,
+            "warn_pct": 70.0,
+            "high_pct": 85.0,
+            "window_note": f"Рабочее окно OpenRouter ({or_slug or 'API'}): {k_lbl} токенов",
+        }
     if raw_low.startswith("claude-code:"):
         return {
             "family": "claude_code",
@@ -3346,6 +3472,21 @@ def _format_recovery_attachments_manifest(attachments: Any) -> str:
     return f"[Вложения сообщения: {', '.join(items)}]"
 
 
+def _is_ephemeral_prompt_spill_path(raw_path: str) -> bool:
+    """Return True if `raw_path` refers to a temporary Hub CLI prompt-spill buffer file."""
+    s = str(raw_path or "").strip()
+    if not s:
+        return False
+    name = Path(s.replace("\\", "/")).name.lower()
+    if not name:
+        return False
+    return (
+        name in ("large_prompt_input.md", "_compact_context_source.md")
+        or name.startswith("_large_prompt_input_")
+        or name.startswith("_passport_prompt_")
+    )
+
+
 def _format_recovery_assistant_tool_facts(tool_calls: Any) -> str:
     if not isinstance(tool_calls, list) or not tool_calls:
         return ""
@@ -3357,7 +3498,7 @@ def _format_recovery_assistant_tool_facts(tool_calls: Any) -> str:
         if not isinstance(raw_p, str):
             return
         s = raw_p.strip()
-        if not s or len(touched_paths) >= 10:
+        if not s or len(touched_paths) >= 10 or _is_ephemeral_prompt_spill_path(s):
             return
         label = Path(s.replace("\\", "/")).name or s
         if len(s) <= 64:
@@ -3419,7 +3560,7 @@ def _build_history_recovery_prompt(
     clean_summary = (compacted_summary or "").strip()
     clean_partial = (partial_assistant_text or "").rstrip()
     clean_tools = [tc for tc in (resume_tool_calls or []) if isinstance(tc, dict)]
-    has_resume_progress = bool(clean_tools or clean_partial or is_continue_turn)
+    has_resume_progress = bool(clean_tools or clean_partial)
 
     filtered: list[dict[str, Any]] = []
     for m in history_messages[:-1]:
@@ -3431,6 +3572,14 @@ def _build_history_recovery_prompt(
         has_att = bool(_format_recovery_attachments_manifest(m.get("attachments")))
         if has_txt or has_att:
             filtered.append(m)
+
+    if (
+        is_continue_turn
+        and not has_resume_progress
+        and filtered
+        and filtered[-1].get("role") == "user"
+    ):
+        filtered.pop()
 
     recent_limit = 6 if clean_summary else 12
     recent = filtered[-recent_limit:]
@@ -3700,10 +3849,19 @@ def _augment_prompt_for_mode(
 ) -> str:
     parts: list[str] = []
     if kind == "chat" and is_first_turn:
-        parts.append(
+        chat_intro = (
             "[Режим: обычный разговорный чат без привязки к кодовой базе. "
-            "Отвечай естественно, структурированно и по делу, как в веб-чате Gemini.]\n"
+            "Отвечай естественно, структурированно и по делу, как в веб-чате Gemini."
         )
+        if not live_voice:
+            chat_intro += (
+                " Для создания и отправки пользователю готовых файлов документов "
+                "(`.docx`, `.pdf`, `.xlsx`, `.csv`, `.rtf`, `.html`, `.md`, `.txt`) "
+                "вызывай MCP `hub_docs` → `export_document` "
+                "(`style_preset=\"legal\"` для договоров и официальных бумаг) "
+                "и вставляй карточку `![Краткая подпись](file:///...)`."
+            )
+        parts.append(chat_intro + "]\n")
     elif kind == "project" and access_mode == "read_only" and is_first_turn and not live_voice:
         parts.append(PLAN_TASK_PROFILE_INSTRUCTION)
     if not live_voice and (
@@ -3896,6 +4054,27 @@ MAX_PARKED_TURN_RESUMES: int = 2
 MAX_EMPTY_TURN_RESUMES: int = 2
 CAPACITY_RETRY_BACKOFF_SECS: tuple[float, float] = (2.0, 4.0)
 AUTO_CONTINUE_PAUSE_SEC: float = 1.5
+
+AGY_EAGER_PROMPT_SPILL_CHARS: int = 16_000
+AGY_WINDOWS_MAX_CMDLINE_WCHARS: int = 24_000
+AGY_POSIX_MAX_CMDLINE_BYTES: int = 100_000
+
+
+def windows_cmdline_wchar_len(args: Sequence[Any]) -> int:
+    """Return the exact UTF-16LE WCHAR length Windows CreateProcessW sees for `args`."""
+    return len(subprocess.list2cmdline([str(a) for a in args]).encode("utf-16-le")) // 2
+
+
+def is_cli_cmdline_too_long(
+    args: Sequence[Any],
+    *,
+    is_windows: Optional[bool] = None,
+) -> bool:
+    """Return True when `args` exceeds the safe CLI command-line budget for the target OS."""
+    use_win = IS_WINDOWS if is_windows is None else bool(is_windows)
+    if use_win:
+        return windows_cmdline_wchar_len(args) > AGY_WINDOWS_MAX_CMDLINE_WCHARS
+    return sum(len(str(a).encode("utf-8")) for a in args) > AGY_POSIX_MAX_CMDLINE_BYTES
 
 
 def _spill_prompt_to_upload_file(prompt_text: str, upload_dir: Path) -> tuple[Path, str]:
@@ -4277,26 +4456,61 @@ def _build_continue_turn_prompt(
     partial_assistant_text: str,
     *,
     was_cancelled: bool = False,
+    original_user_prompt: str = "",
+    has_tool_progress: bool = False,
 ) -> str:
     reason_ru = (
         "остановлен пользователем"
         if was_cancelled
         else "прерван по сетевому таймауту / обрыву соединения"
     )
+    reason_attempt_ru = (
+        "остановлена пользователем"
+        if was_cancelled
+        else "прервана по сетевому таймауту / обрыву соединения"
+    )
     partial = (partial_assistant_text or "").rstrip()
+    orig_clean = (original_user_prompt or "").strip()
+
+    if not partial and not has_tool_progress:
+        if orig_clean:
+            return (
+                f"[СИСТЕМНЫЙ ПОВТОР ПРЕРВАННОГО ХОДА: Предыдущая попытка ответа была {reason_attempt_ru} до начала вывода. "
+                "Ниже приведён полный исходный запрос пользователя — выполни его полностью по существу, "
+                "БЕЗ извинений и упоминания прерывания:]\n\n"
+                f"{orig_clean}"
+            )
+        return (
+            f"[СИСТЕМНЫЙ ПОВТОР ПРЕРВАННОГО ХОДА: Предыдущая попытка ответа была {reason_attempt_ru} до начала вывода. "
+            "Изучи прикреплённые пользователем файлы и выполни запрос по существу, БЕЗ извинений и упоминания прерывания.]"
+        )
+
     chunk_hint = (
         "Если требуется создать или изменить крупный файл (>350 строк), сначала запиши компактный каркас/первую часть "
         "через `write_file`, а остальные секции дописывай последовательными компактными вызовами `edit_file` или "
         "`write_file(Append=True)`, чтобы ни один одиночный вызов не зависал при стриминге."
     )
+    user_task_anchor = ""
+    if orig_clean:
+        clipped_orig = (
+            _clip_recovery_text_head_tail(orig_clean, 6000)
+            if len(orig_clean) > 6000
+            else orig_clean
+        )
+        user_task_anchor = (
+            "\nИсходный запрос пользователя в этом ходе (держи фокус строго на нём):\n"
+            f"«{clipped_orig}»\n"
+        )
+
     if partial:
         tail = partial[-1200:]
+        sep_before_tail = "" if user_task_anchor else "\n"
         return (
             f"[СИСТЕМНОЕ ПРОДОЛЖЕНИЕ ХОДА: Предыдущий ход был {reason_ru}. "
             "При необходимости сначала проверь актуальное состояние уже изменённых файлов в рабочей папке, "
             "не повторяй уже выполненные шаги и продолжи выполнение задачи ровно с места остановки — "
             "БЕЗ извинений, вступлений и дублирования уже выведенного текста. "
-            f"{chunk_hint}\n"
+            f"{chunk_hint}{user_task_anchor}{sep_before_tail}"
             "Пользователь уже видит в этой же карточке текст, заканчивающийся на:\n"
             f"«{tail}»\n"
             "Продолжай ответ непосредственно со следующего символа или абзаца после этого фрагмента.]"
@@ -4305,7 +4519,7 @@ def _build_continue_turn_prompt(
         f"[СИСТЕМНОЕ ПРОДОЛЖЕНИЕ ХОДА: Предыдущий ход был {reason_ru}. "
         "При необходимости сначала проверь актуальное состояние уже изменённых файлов в рабочей папке, "
         "не повторяй уже выполненные шаги и продолжи выполнение задачи ровно с места остановки — "
-        f"БЕЗ извинений и лишних вступлений. {chunk_hint}]"
+        f"БЕЗ извинений и лишних вступлений. {chunk_hint}{user_task_anchor.rstrip()}]"
     )
 
 
@@ -4376,6 +4590,7 @@ async def stream_agy_turn(
     agy_account_id: str = "",
     preferred_agy_account_id: str = "",
     disable_default_guardrails: bool = False,
+    active_agents: Optional[list[dict[str, Any]]] = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """
     Execute a turn via official agy CLI --output-format stream-json and yield live events:
@@ -4593,6 +4808,11 @@ async def stream_agy_turn(
     run_state.host_allowed = allow_hub_host
     run_state.extra_dirs = list(clean_extra_dirs)
     run_state.sandbox_network = str((user or {}).get("sandbox_network") or "internet")
+    run_state.active_agent_ids = [
+        str(a["id"]).strip()
+        for a in (active_agents or [])
+        if isinstance(a, dict) and str(a.get("id") or "").strip()
+    ]
     run_state.model = str(model or "")
     run_state.engine = "agy"
     if kind == "project":
@@ -4700,6 +4920,7 @@ async def stream_agy_turn(
             is_recovery = attempt_marker == "__RECOVERY__"
             resume_id = "" if is_recovery else attempt_marker
             is_first_turn = not bool(resume_id)
+            spilled_stub_prompts: set[str] = set()
 
             tool_map, base_thinking_prefix = _seed_initial_turn_state()
 
@@ -4718,7 +4939,7 @@ async def stream_agy_turn(
             effective_prompt = _augment_prompt_for_mode(
                 kind=kind,
                 prompt=prompt,
-                attachments=[] if (is_continue_turn and bool(resume_id) and not is_recovery) else attachments,
+                attachments=attachments,
                 is_first_turn=is_first_turn,
                 access_mode=effective_access_mode,
                 inline_hub_rules="",
@@ -4731,6 +4952,12 @@ async def stream_agy_turn(
                 project_dir=proj_dir,
                 disable_default_guardrails=disable_default_guardrails,
             )
+            if active_agents and not live_voice:
+                from .agents_service import build_active_agents_prompt_block
+
+                agents_block = build_active_agents_prompt_block(active_agents)
+                if agents_block:
+                    effective_prompt = f"{agents_block}\n\n{effective_prompt}"
             if is_recovery:
                 effective_prompt = _build_history_recovery_prompt(
                     history_messages,
@@ -4772,15 +4999,16 @@ async def stream_agy_turn(
             )
 
             extra_upload_dir: Optional[Path] = None
-            if len(effective_prompt) > 28500:
-                # Step 1 guard against Windows CreateProcessW 32,767-char CLI argument limit
+            if len(effective_prompt) > AGY_EAGER_PROMPT_SPILL_CHARS:
+                # Step 1 guard against Windows CreateProcessW 32,767-WCHAR CLI argument limit
                 extra_upload_dir = primary_upload_dir
-                if not extra_upload_dir.exists():
+                if not extra_upload_dir.exists() and created_upload_dir_for_prompt is None:
                     created_upload_dir_for_prompt = extra_upload_dir
                 large_prompt_file, effective_prompt = _spill_prompt_to_upload_file(
                     effective_prompt, extra_upload_dir
                 )
                 created_large_prompt_files.append(large_prompt_file)
+                spilled_stub_prompts.add(effective_prompt)
 
             existing_upload_dirs = config.resolve_chat_upload_dirs_for_turn(
                 turn_chat_ref,
@@ -4794,8 +5022,7 @@ async def stream_agy_turn(
                     if not cand_ud.exists():
                         continue
                     has_real_files = any(
-                        f.name != "large_prompt_input.md"
-                        and not f.name.startswith("_large_prompt_input_")
+                        not _is_ephemeral_prompt_spill_path(f.name)
                         for f in cand_ud.iterdir()
                     )
                     if (
@@ -4811,6 +5038,8 @@ async def stream_agy_turn(
                 kind == "project"
                 and (effective_access_mode in ("read_only", "write_files") or force_no_host_shell)
             )
+            allow_hub_docs_turn = bool(not live_voice)
+            allow_hub_agents_turn = bool(active_agents and not live_voice)
 
             active_conv_id = resume_id
             consecutive_auto_continues = 0
@@ -4859,6 +5088,8 @@ async def stream_agy_turn(
                     or not is_admin
                     or effective_access_mode != "full_access")
                     or allow_hub_openrouter
+                    or allow_hub_docs_turn
+                    or allow_hub_agents_turn
                 ):
                     for ro_dir in _collect_safe_cli_readonly_dirs(active_cli_home):
                         built.extend(["--add-dir", str(ro_dir)])
@@ -4873,6 +5104,8 @@ async def stream_agy_turn(
                         allow_hub_sandbox=allow_hub_sandbox,
                         allow_hub_host=allow_hub_host,
                         allow_hub_files=allow_hub_files_turn,
+                        allow_hub_docs=allow_hub_docs_turn,
+                        allow_hub_agents=allow_hub_agents_turn,
                         cli_home_dir=active_cli_home,
                         project_dir=proj_dir,
                         extra_dirs=clean_extra_dirs,
@@ -4898,17 +5131,14 @@ async def stream_agy_turn(
                     log_args = ["--log-file", str(attempt_log)]
 
                 cmd = _assemble_agy_cmd(current_prompt, current_resume_id) + log_args
-                cmd_too_long = (
-                    len(subprocess.list2cmdline(cmd)) > 32_400
-                    if IS_WINDOWS
-                    else sum(len(str(a).encode("utf-8")) for a in cmd) > 100_000
-                )
-                if cmd_too_long and "_large_prompt_input_" not in current_prompt:
+                cmd_too_long = is_cli_cmdline_too_long(cmd)
+                if cmd_too_long and current_prompt not in spilled_stub_prompts:
                     if not primary_upload_dir.exists() and created_upload_dir_for_prompt is None:
                         created_upload_dir_for_prompt = primary_upload_dir
                     spilled_file, spilled_stub = _spill_prompt_to_upload_file(
                         current_prompt, primary_upload_dir
                     )
+                    spilled_stub_prompts.add(spilled_stub)
                     created_large_prompt_files.append(spilled_file)
                     if primary_upload_dir not in turn_upload_dirs:
                         turn_upload_dirs.insert(0, primary_upload_dir)
@@ -6259,51 +6489,23 @@ async def compact_chat_context(
             "model": str(res_codex.get("model") or eff_model),
         }
 
-    if len(full_prompt) > 22000:
-        extra_upload_dir = config.resolve_chat_uploads_dir(chat)
-        extra_upload_dir.mkdir(parents=True, exist_ok=True)
-        temp_input_file = extra_upload_dir / "_compact_context_source.md"
-        temp_input_file.write_text(full_transcript, encoding="utf-8")
-        up_posix = extra_upload_dir.resolve().as_posix().rstrip("/")
-        settings = {
-            "allowNonWorkspaceAccess": False,
-            "permissions": {
-                "allow": [f"read_file({up_posix}/*)"],
-                "deny": _dedupe_patterns(
-                    [
-                        *MCP_DENY_PATTERNS,
-                        "write_file(*)",
-                        "command(*)",
-                        "read_url(*)",
-                        *HEADLESS_ASYNC_DENY_PATTERNS,
-                    ]
-                ),
-            },
-        }
-        effective_prompt = (
-            f"{system_instructions}"
-            f"Полная стенограмма диалога сохранена в файле `{temp_input_file}`. "
-            "Прочитай его через `read_file` и сразу выведи итоговую сжатую сводку по 4 разделам."
-        )
-    else:
-        settings = {
-            "allowNonWorkspaceAccess": False,
-            "permissions": {
-                "allow": [],
-                "deny": _dedupe_patterns(
-                    [
-                        *MCP_DENY_PATTERNS,
-                        "read_file(*)",
-                        "write_file(*)",
-                        "command(*)",
-                        "read_url(*)",
-                        *HEADLESS_ASYNC_DENY_PATTERNS,
-                    ]
-                ),
-            },
-        }
-        effective_prompt = full_prompt
-
+    settings = {
+        "allowNonWorkspaceAccess": False,
+        "permissions": {
+            "allow": [],
+            "deny": _dedupe_patterns(
+                [
+                    *MCP_DENY_PATTERNS,
+                    "read_file(*)",
+                    "write_file(*)",
+                    "command(*)",
+                    "read_url(*)",
+                    *HEADLESS_ASYNC_DENY_PATTERNS,
+                ]
+            ),
+        },
+    }
+    effective_prompt = full_prompt
     cmd = [
         agy_bin,
         "-p",
@@ -6316,38 +6518,80 @@ async def compact_chat_context(
         "--settings",
         json.dumps(settings),
     ]
-    if extra_upload_dir is not None:
-        cmd.extend(["--add-dir", str(extra_upload_dir)])
 
     from . import database
-    resolved_compact_acc = await resolve_agy_account_for_chat_turn(
-        model,
-        preferred_account_id=str(chat.get("preferred_agy_account_id") or ""),
-        current_chat_account_id=str(chat.get("agy_account_id") or ""),
-    )
-    auxiliary_account = resolved_compact_acc["account"]
-    compact_proxy_url = await proxy_router.ensure_proxy_for_context(
-        "agy",
-        account_id=auxiliary_account["id"] if auxiliary_account else "",
-    )
-    compact_cwd = await asyncio.to_thread(
-        config.resolve_user_chat_sandbox_dir,
-        chat.get("user_id") or "admin",
-        str(chat["id"]),
-        create=True,
-    )
-    sys_cli_home = await materialize_agy_account_home(auxiliary_account, "_system")
-    compact_env = _build_subprocess_env(
-        isolated_home_override=sys_cli_home,
-        proxy_url=compact_proxy_url,
-    )
+    auxiliary_account: Optional[dict[str, Any]] = None
+    sys_cli_home: Optional[Path] = None
     tmp_conv_id = ""
     accumulated_text = ""
     fallback_response = ""
     result_error: Optional[str] = None
     usage_data: dict[str, Any] = {}
+    proc: Optional[asyncio.subprocess.Process] = None
 
     try:
+        if len(full_prompt) > AGY_EAGER_PROMPT_SPILL_CHARS or is_cli_cmdline_too_long(cmd):
+            extra_upload_dir = config.resolve_chat_uploads_dir(chat)
+            extra_upload_dir.mkdir(parents=True, exist_ok=True)
+            temp_input_file = extra_upload_dir / "_compact_context_source.md"
+            temp_input_file.write_text(full_transcript, encoding="utf-8")
+            settings = {
+                "allowNonWorkspaceAccess": False,
+                "permissions": {
+                    "allow": [f"read_file({p}/*)" for p in _posix_path_variants(extra_upload_dir)],
+                    "deny": _dedupe_patterns(
+                        [
+                            *MCP_DENY_PATTERNS,
+                            "write_file(*)",
+                            "command(*)",
+                            "read_url(*)",
+                            *HEADLESS_ASYNC_DENY_PATTERNS,
+                        ]
+                    ),
+                },
+            }
+            effective_prompt = (
+                f"{system_instructions}"
+                f"Полная стенограмма диалога сохранена в файле `{temp_input_file}`. "
+                "Прочитай его через `read_file` и сразу выведи итоговую сжатую сводку по 4 разделам."
+            )
+            cmd = [
+                agy_bin,
+                "-p",
+                effective_prompt,
+                "--output-format",
+                "stream-json",
+                "--model",
+                model,
+                "--disable-slash-commands",
+                "--settings",
+                json.dumps(settings),
+                "--add-dir",
+                str(extra_upload_dir),
+            ]
+
+        resolved_compact_acc = await resolve_agy_account_for_chat_turn(
+            model,
+            preferred_account_id=str(chat.get("preferred_agy_account_id") or ""),
+            current_chat_account_id=str(chat.get("agy_account_id") or ""),
+        )
+        auxiliary_account = resolved_compact_acc["account"]
+        compact_proxy_url = await proxy_router.ensure_proxy_for_context(
+            "agy",
+            account_id=auxiliary_account["id"] if auxiliary_account else "",
+        )
+        compact_cwd = await asyncio.to_thread(
+            config.resolve_user_chat_sandbox_dir,
+            chat.get("user_id") or "admin",
+            str(chat["id"]),
+            create=True,
+        )
+        sys_cli_home = await materialize_agy_account_home(auxiliary_account, "_system")
+        compact_env = _build_subprocess_env(
+            isolated_home_override=sys_cli_home,
+            proxy_url=compact_proxy_url,
+        )
+
         proc = await create_agy_subprocess_exec(
             *cmd,
             cwd=str(compact_cwd),
@@ -6440,7 +6684,7 @@ async def compact_chat_context(
             "model": model,
         }
     finally:
-        if 'proc' in locals() and hasattr(proc, "aclose_lease"):
+        if proc is not None and hasattr(proc, "aclose_lease"):
             await proc.aclose_lease()
         if auxiliary_account and auxiliary_account.get("has_credentials"):
             await sync_refreshed_agy_credentials_back(auxiliary_account["id"])
@@ -6450,11 +6694,11 @@ async def compact_chat_context(
             except Exception:
                 pass
         if tmp_conv_id:
+            conv_roots = [AGY_CLI_DATA_DIR / "conversations"]
+            if sys_cli_home is not None:
+                conv_roots.append(sys_cli_home / ".gemini" / "antigravity-cli" / "conversations")
             for ext in (".db", ".db-wal", ".db-shm"):
-                for conv_root in (
-                    AGY_CLI_DATA_DIR / "conversations",
-                    sys_cli_home / ".gemini" / "antigravity-cli" / "conversations",
-                ):
+                for conv_root in conv_roots:
                     try:
                         (conv_root / f"{tmp_conv_id}{ext}").unlink(missing_ok=True)
                     except Exception:
@@ -6777,15 +7021,10 @@ async def generate_project_passport_via_cli(
         json.dumps(settings),
     ]
 
-    passport_proxy_url = await proxy_router.ensure_proxy_for_context("agy")
-    CHAT_SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
     from . import database
-    auxiliary_account = await database.get_active_account_profile()
-    sys_cli_home = await materialize_agy_account_home(auxiliary_account, "_system")
-    sub_env = _build_subprocess_env(
-        isolated_home_override=sys_cli_home,
-        proxy_url=passport_proxy_url,
-    )
+    temp_passport_file: Optional[Path] = None
+    auxiliary_account: Optional[dict[str, Any]] = None
+    sys_cli_home: Optional[Path] = None
     tmp_conv_id = ""
     accumulated_text = ""
     fallback_response = ""
@@ -6793,6 +7032,65 @@ async def generate_project_passport_via_cli(
     proc: Optional[asyncio.subprocess.Process] = None
 
     try:
+        CHAT_SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
+        if len(prompt) > AGY_EAGER_PROMPT_SPILL_CHARS or is_cli_cmdline_too_long(cmd):
+            temp_passport_file = CHAT_SANDBOX_DIR / f"_passport_prompt_{uuid.uuid4().hex[:8]}.md"
+            temp_passport_file.write_text(prompt, encoding="utf-8")
+            settings = {
+                "allowNonWorkspaceAccess": False,
+                "permissions": {
+                    "allow": [f"read_file({p})" for p in _posix_path_variants(temp_passport_file)],
+                    "deny": _dedupe_patterns(
+                        [
+                            *MCP_DENY_PATTERNS,
+                            "write_file(*)",
+                            "command(*)",
+                            "read_url(*)",
+                            *HEADLESS_ASYNC_DENY_PATTERNS,
+                        ]
+                    ),
+                },
+            }
+            raw_bytes = prompt.encode("utf-8")
+            total_bytes = len(raw_bytes)
+            total_lines = prompt.count("\n") + 1
+            if total_bytes > 45_000 or total_lines > 780:
+                read_hint = (
+                    "Внимание: объём файла превышает разовый лимит read_file (800 строк / 46080 байт) — "
+                    "прочитай его целиком последовательными вызовами read_file через StartLine/EndLine или ByteOffset."
+                )
+            else:
+                read_hint = "Сначала полностью прочитай этот файл через read_file."
+            effective_passport_prompt = (
+                f"Полный запрос на сборку «Паспорта и правил проекта» для `{project_name}` сохранён в файле "
+                f"`{temp_passport_file}` ({total_lines} строк, {total_bytes} байт UTF-8). "
+                f"{read_hint} "
+                "Затем верни СТРОГО один валидный JSON-объект с полями "
+                "`passport_overview`, `passport_rules`, `passport_file_map`, `starter_changelog` без лишнего текста."
+            )
+            cmd = [
+                agy_bin,
+                "-p",
+                effective_passport_prompt,
+                "--output-format",
+                "stream-json",
+                "--model",
+                model_id,
+                "--disable-slash-commands",
+                "--settings",
+                json.dumps(settings),
+                "--add-dir",
+                str(CHAT_SANDBOX_DIR),
+            ]
+
+        passport_proxy_url = await proxy_router.ensure_proxy_for_context("agy")
+        auxiliary_account = await database.get_active_account_profile()
+        sys_cli_home = await materialize_agy_account_home(auxiliary_account, "_system")
+        sub_env = _build_subprocess_env(
+            isolated_home_override=sys_cli_home,
+            proxy_url=passport_proxy_url,
+        )
+
         proc = await create_agy_subprocess_exec(
             *cmd,
             cwd=str(CHAT_SANDBOX_DIR),
@@ -6904,12 +7202,17 @@ async def generate_project_passport_via_cli(
             await proc.aclose_lease()
         if auxiliary_account and auxiliary_account.get("has_credentials"):
             await sync_refreshed_agy_credentials_back(auxiliary_account["id"])
+        if temp_passport_file is not None:
+            try:
+                temp_passport_file.unlink(missing_ok=True)
+            except Exception:
+                pass
         if tmp_conv_id:
+            conv_roots = [AGY_CLI_DATA_DIR / "conversations"]
+            if sys_cli_home is not None:
+                conv_roots.append(sys_cli_home / ".gemini" / "antigravity-cli" / "conversations")
             for ext in (".db", ".db-wal", ".db-shm"):
-                for conv_root in (
-                    AGY_CLI_DATA_DIR / "conversations",
-                    sys_cli_home / ".gemini" / "antigravity-cli" / "conversations",
-                ):
+                for conv_root in conv_roots:
                     try:
                         (conv_root / f"{tmp_conv_id}{ext}").unlink(missing_ok=True)
                     except Exception:
@@ -7093,11 +7396,11 @@ async def probe_unknown_models_passport_via_cli(
         if auxiliary_account and auxiliary_account.get("has_credentials"):
             await sync_refreshed_agy_credentials_back(auxiliary_account["id"])
         if tmp_conv_id:
+            conv_roots = [AGY_CLI_DATA_DIR / "conversations"]
+            if sys_cli_home is not None:
+                conv_roots.append(sys_cli_home / ".gemini" / "antigravity-cli" / "conversations")
             for ext in (".db", ".db-wal", ".db-shm"):
-                for conv_root in (
-                    AGY_CLI_DATA_DIR / "conversations",
-                    sys_cli_home / ".gemini" / "antigravity-cli" / "conversations",
-                ):
+                for conv_root in conv_roots:
                     try:
                         (conv_root / f"{tmp_conv_id}{ext}").unlink(missing_ok=True)
                     except Exception:

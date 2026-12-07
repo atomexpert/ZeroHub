@@ -147,7 +147,7 @@ LINKED_IDS = set("""
     saveProjExtraDirsBtn saveProjectMemoryBtn saveUserBtn saveUserRulesBtn savedProfilesBar
     scgBar5hFill scgBar5hLabel scgBar5hVal scgBar7dFill scgBar7dLabel scgBar7dVal scgCardName
     scgCardView scgCompactDot scgCompactView scgRightMeta scgStatusDot scgSubline scgSwitchAccBtn
-    scgTitleText scgTokensPill scrollBottomBtn searchInput securityDot securityModeWrap
+    scgTitleText scgTokensPill scrollBottomBtn scrollMsgStartBtn searchInput securityDot securityModeWrap
     segFullAccessBtn selToolbarCopyBtn selToolbarPinMemBtn selToolbarReplyBtn selToolbarSep
     selToolbarSepPin sendBtn sendProcessLogsToAiBtn sendToCodeBackdrop sendToCodeMenu
     settingsAccountBadge settingsCgptStatusBadge settingsCgptSubHint settingsChatGptBlock
@@ -228,6 +228,9 @@ LINKED_IDS = set("""
     projEnvSearchInput projEnvSecurityBanner projEnvTableWrap projMemPaneEnv projMemTabEnvBtn
     projMemoryEnvCount projSecretsFilesCard projSecretsFilesCount projSecretsFilesList
     saveProjEnvBtn
+    settingsNativeAudioCard nativeAudioStatusBadge nativeOpenaiKeyInput
+    nativeOpenaiMaskPill nativeOpenaiVoiceSelect testNativeOpenaiBtn clearNativeOpenaiKeyBtn
+    saveNativeAudioConfigBtn nativeAudioStatusHint
 """.split())
 
 
@@ -437,6 +440,7 @@ function smoke(width, height, userAgent) {
   assert.ok(!api.DELIVERABLE_FILE_EXT_RE.test("app.js"));
   const dataExports = new Set([
     "els", "state", "mentionStatsCache", "tabViewCache", "COPY_STRIP_SELECTOR", "DELIVERABLE_FILE_EXT_RE",
+    "MAX_REFERENCED_CHATS", "MAX_PENDING_HQ_RETURNS", "MAX_MENTION_MENU_ITEMS",
   ]);
   for (const [name, method] of Object.entries(api)) {
     if (dataExports.has(name)) continue;

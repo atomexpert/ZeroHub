@@ -26,7 +26,7 @@ from . import config, database
 MCP_SANDBOX_SERVER_NAME = "hub_sandbox"
 MCP_PROTOCOL_VERSION = "2025-03-26"
 _SUPPORTED_MCP_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18"}
-SANDBOX_CONTAINER_SCHEMA = "v2"
+SANDBOX_CONTAINER_SCHEMA = "v3"
 
 SANDBOX_IDLE_TTL_SECONDS = 1500  # 25 minutes
 SANDBOX_MAX_BG_SERVICE_TTL_SECONDS = 86400  # 24 hours ceiling for background scripts
@@ -992,6 +992,12 @@ async def ensure_warm_sandbox_container(
             "TERM=dumb",
             "-e",
             "CI=true",
+            "-e",
+            "GIT_CONFIG_COUNT=1",
+            "-e",
+            "GIT_CONFIG_KEY_0=safe.directory",
+            "-e",
+            "GIT_CONFIG_VALUE_0=*",
             "--add-host=host.docker.internal:127.0.0.1",
             "--add-host=gateway.docker.internal:127.0.0.1",
         ]
@@ -2240,7 +2246,8 @@ async def control_project_sandbox_service(
     if clean_action == "start" and not clean_cmd:
         raise ValueError("Для action='start' необходимо передать непустой command.")
 
-    safe_wd, rel_wd_display = resolve_safe_container_workdir(eff_workdir_input, resolved_dir)
+    safe_wd, _ = resolve_safe_container_workdir(eff_workdir_input, resolved_dir)
+    rel_wd_display = "." if safe_wd == "/workspace" else safe_wd[len("/workspace/") :]
 
     container_name = await ensure_warm_sandbox_container(
         user_id=uid_str,

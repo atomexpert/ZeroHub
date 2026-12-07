@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import ipaddress
 import json
+import logging
 import os
 import platform
 import re
@@ -20,6 +22,7 @@ from dotenv import load_dotenv
 
 IS_WINDOWS: bool = os.name == "nt"
 PLATFORM_LABEL: str = "Windows" if IS_WINDOWS else "Linux"
+logger = logging.getLogger("agy_hub.config")
 
 
 def subprocess_hidden_kwargs() -> dict[str, Any]:
@@ -320,6 +323,23 @@ VOICE_DEVICE: str = os.getenv("HUB_VOICE_DEVICE", "cpu").strip() or "cpu"
 VOICE_CPU_THREADS: int = max(2, min(12, int(os.getenv("HUB_VOICE_THREADS", "8").strip() or "8")))
 VOICE_PRIMARY_ENGINE: str = (os.getenv("HUB_VOICE_ENGINE", "gigaam").strip().lower() or "gigaam")
 GROQ_API_KEY: str = os.getenv("HUB_GROQ_API_KEY", os.getenv("GROQ_API_KEY", "")).strip()
+OPENAI_API_KEY: str = os.getenv("HUB_OPENAI_API_KEY", os.getenv("OPENAI_API_KEY", "")).strip()
+HUB_OPENAI_REALTIME_MODEL: str = (
+    os.getenv("HUB_OPENAI_REALTIME_MODEL", "gpt-realtime").strip()
+    or "gpt-realtime"
+)
+HUB_OPENAI_REALTIME_MINI_MODEL: str = (
+    os.getenv("HUB_OPENAI_REALTIME_MINI_MODEL", "gpt-realtime-mini").strip()
+    or "gpt-realtime-mini"
+)
+HUB_OPENROUTER_AUDIO_MODEL: str = (
+    os.getenv("HUB_OPENROUTER_AUDIO_MODEL", "openai/gpt-audio").strip()
+    or "openai/gpt-audio"
+)
+HUB_OPENROUTER_AUDIO_MINI_MODEL: str = (
+    os.getenv("HUB_OPENROUTER_AUDIO_MINI_MODEL", "openai/gpt-audio-mini").strip()
+    or "openai/gpt-audio-mini"
+)
 
 AGY_APP_DATA_DIR = Path(
     os.getenv("AGY_APP_DATA_DIR", str(Path.home() / ".gemini" / "antigravity"))
@@ -426,11 +446,14 @@ def _lookup_username_by_id_readonly(user_id: str) -> str:
         import urllib.parse
 
         uri = f"file:{urllib.parse.quote(eff_db.resolve().as_posix(), safe='/:')}?mode=ro"
-        with sqlite3.connect(uri, uri=True, timeout=1.5) as conn:
+        conn = sqlite3.connect(uri, uri=True, timeout=1.5)
+        try:
             cur = conn.execute("SELECT username FROM users WHERE id = ? LIMIT 1", (uid,))
             row = cur.fetchone()
             if row and row[0]:
                 return str(row[0]).strip()
+        finally:
+            conn.close()
     except Exception:
         pass
     return ""
@@ -650,12 +673,19 @@ def _unlink_reparse_point(p: Path) -> None:
         os.rmdir(p)
         return
     if p.is_symlink():
-        if IS_WINDOWS and p.is_dir():
+        if IS_WINDOWS:
+            if p.is_dir():
+                try:
+                    os.rmdir(p)
+                    return
+                except OSError:
+                    pass
             try:
-                os.rmdir(p)
+                p.unlink(missing_ok=True)
                 return
             except OSError:
-                pass
+                os.rmdir(p)
+                return
         p.unlink(missing_ok=True)
 
 
@@ -677,20 +707,167 @@ def _assert_agy_local_path(path: Path) -> None:
         raise ValueError("Корень CLI HOME не может быть ссылкой")
 
 
-def _agy_link(link: Path, target: Path) -> None:
-    if _is_junction_or_symlink(link):
-        if link.resolve() == target.resolve():
-            return
-        raise ValueError("Неожиданный маршрут ссылки профиля")
-    if link.exists():
-        raise ValueError("Путь ссылки профиля уже занят")
+def _next_agy_backup_path(path: Path) -> Path:
+    base_name = f"{path.name}.backup"
+    candidate = path.with_name(base_name)
+    if not candidate.exists() and not _is_junction_or_symlink(candidate):
+        return candidate
+    idx = 1
+    while True:
+        candidate = path.with_name(f"{base_name}.{idx}")
+        if not candidate.exists() and not _is_junction_or_symlink(candidate):
+            return candidate
+        idx += 1
+
+
+def _is_busy_dir_error(exc: OSError) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    if getattr(exc, "winerror", None) in (5, 32, 33, 145):
+        return True
+    if getattr(exc, "errno", None) in (errno.EACCES, errno.EPERM, errno.EBUSY, errno.ENOTEMPTY):
+        return True
+    return False
+
+
+def _merge_missing_files_into_target(src_dir: Path, target_dir: Path) -> None:
+    """Copy missing regular files from src_dir to target_dir, ignoring nested reparse points."""
+    try:
+        src_resolved = src_dir.resolve()
+        target_resolved = target_dir.resolve()
+    except OSError:
+        return
+    if src_resolved == target_resolved:
+        return
+    try:
+        target_resolved.relative_to(src_resolved)
+        return
+    except ValueError:
+        pass
+
+    target_resolved.mkdir(parents=True, exist_ok=True)
+    for parent, dirs, files in os.walk(src_dir, followlinks=False):
+        parent_p = Path(parent)
+        dirs[:] = [d for d in dirs if not _is_junction_or_symlink(parent_p / d)]
+        for fname in files:
+            src_file = parent_p / fname
+            if _is_junction_or_symlink(src_file):
+                continue
+            try:
+                rel = src_file.relative_to(src_dir)
+            except ValueError:
+                continue
+            cur = target_resolved
+            unsafe_ancestor = False
+            for part in rel.parts[:-1]:
+                cur = cur / part
+                if _is_junction_or_symlink(cur) or (cur.exists() and not cur.is_dir()):
+                    unsafe_ancestor = True
+                    break
+            if unsafe_ancestor:
+                continue
+            dst_file = target_resolved / rel
+            if dst_file.exists() or _is_junction_or_symlink(dst_file):
+                continue
+            try:
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_file, dst_file)
+            except OSError as exc:
+                logger.warning(
+                    "Профиль Google AI: не удалось перенести файл %s в %s перед парковкой (%s)",
+                    src_file.absolute(),
+                    dst_file.absolute(),
+                    exc,
+                )
+
+
+def _park_conflicting_agy_path(path: Path, target: Path) -> Optional[Path]:
+    """Safely park an ordinary directory or file blocking an AGY profile link."""
+    if not path.exists() or _is_junction_or_symlink(path):
+        return None
+    if path.is_dir():
+        if not any(path.iterdir()):
+            path.rmdir()
+            return None
+        _merge_missing_files_into_target(path, target)
+
+    for _ in range(100):
+        backup_path = _next_agy_backup_path(path)
+        try:
+            path.rename(backup_path)
+            logger.warning(
+                "Профиль Google AI: конфликтующий путь %s перенесён в резервную копию %s",
+                path.absolute(),
+                backup_path.absolute(),
+            )
+            return backup_path
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"Не удалось подобрать свободное имя резервной копии для {path.absolute()}")
+
+
+def _agy_link(link: Path, target: Path, *, allow_busy_dir_fallback: bool = False) -> None:
+    target.mkdir(parents=True, exist_ok=True)
+    target_resolved = target.resolve()
     link.parent.mkdir(parents=True, exist_ok=True)
+
+    if _is_junction_or_symlink(link):
+        try:
+            if link.exists() and link.resolve() == target_resolved:
+                return
+        except OSError:
+            pass
+        logger.warning(
+            "Профиль Google AI: перепривязываю устаревшую или битую ссылку %s -> %s",
+            link.absolute(),
+            target_resolved,
+        )
+        try:
+            _unlink_reparse_point(link)
+        except OSError as exc:
+            if allow_busy_dir_fallback and _is_busy_dir_error(exc) and link.exists() and link.is_dir():
+                logger.warning(
+                    "Профиль Google AI: ссылка %s временно занята другим процессом (%s); "
+                    "перепривязка отложена до следующего запуска",
+                    link.absolute(),
+                    exc,
+                )
+                return
+            raise
+    elif link.exists():
+        try:
+            if link.resolve() == target_resolved:
+                return
+        except OSError:
+            pass
+        try:
+            _park_conflicting_agy_path(link, target_resolved)
+        except OSError as exc:
+            if allow_busy_dir_fallback and _is_busy_dir_error(exc) and link.exists() and link.is_dir():
+                logger.warning(
+                    "Профиль Google AI: директория %s временно занята другим процессом (%s); "
+                    "продолжаю ход с существующей папкой, переключение ссылки выполнится позже",
+                    link.absolute(),
+                    exc,
+                )
+                return
+            raise
+
     if IS_WINDOWS:
-        result = subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(target.resolve())], capture_output=True, timeout=5, **subprocess_hidden_kwargs())
-        if result.returncode:
-            raise OSError("Не удалось создать junction профиля")
+        result = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target_resolved)],
+            capture_output=True,
+            timeout=5.0,
+            **subprocess_hidden_kwargs(),
+        )
+        if result.returncode != 0 and not _is_junction_or_symlink(link):
+            os.symlink(str(target_resolved), str(link), target_is_directory=True)
     else:
-        link.symlink_to(target.resolve(), target_is_directory=True)
+        try:
+            os.symlink(str(target_resolved), str(link), target_is_directory=True)
+        except FileExistsError:
+            if not (_is_junction_or_symlink(link) and link.exists() and link.resolve() == target_resolved):
+                raise
 
 
 def ensure_agy_account_cli_data_dir(account_id: str) -> Path:
@@ -711,8 +888,8 @@ def ensure_agy_account_cli_data_dir(account_id: str) -> Path:
         shutil.copy2(settings, dest / settings.name)
     for name in ('builtin', 'mcp'):
         target = AGY_CLI_DATA_DIR / name
-        if target.is_dir():
-            _agy_link(dest / name, target)
+        target.mkdir(parents=True, exist_ok=True)
+        _agy_link(dest / name, target, allow_busy_dir_fallback=True)
     return dest
 
 
@@ -725,8 +902,12 @@ def ensure_user_agy_account_home(user_or_id: object, account_id: str) -> Path:
     gemini = home / '.gemini'
     gemini.mkdir(parents=True, exist_ok=True)
     (base / '.gemini' / 'config').mkdir(parents=True, exist_ok=True)
-    _agy_link(gemini / 'config', base / '.gemini' / 'config')
-    _agy_link(gemini / 'antigravity-cli', ensure_agy_account_cli_data_dir(account_id))
+    _agy_link(gemini / 'config', base / '.gemini' / 'config', allow_busy_dir_fallback=True)
+    _agy_link(
+        gemini / 'antigravity-cli',
+        ensure_agy_account_cli_data_dir(account_id),
+        allow_busy_dir_fallback=True,
+    )
     rules = base / '.gemini' / 'GEMINI.md'
     if rules.is_file():
         _atomic_sync_text_file(gemini / 'GEMINI.md', rules.read_text(encoding='utf-8'))
@@ -1676,33 +1857,109 @@ def _find_npm_bin() -> str:
     return ""
 
 
-def _unwrap_npm_shim_to_claude_js(shim_path: Path) -> str:
-    """Given `.../node_modules/.bin/claude.cmd` or `%APPDATA%/npm/claude.cmd`, return `cli.js` if present."""
-    if not _find_node_bin():
-        return ""
+def _resolve_claude_pkg_entry(nm_dir: Path) -> tuple[str, str]:
+    """Resolve `@anthropic-ai/claude-code` inside `nm_dir` (`node_modules`).
+
+    Returns `(entry_path, cli_js_path)`:
+    1. Native binary `bin/claude.exe` (`bin/claude` on POSIX) for CLI v2.1.x+ (`cli_js_path == ""`).
+    2. Platform-specific optional package (`@anthropic-ai/claude-code-<os>-<arch>/claude[.exe]`).
+    3. Legacy `cli.js` (when `node` is installed) for CLI < v2.1 (`entry_path == cli_js_path`).
+    """
+    exe_name = "claude.exe" if IS_WINDOWS else "claude"
+    pkg_dir = nm_dir / "@anthropic-ai" / "claude-code"
+
+    # 1. Native binary placed in @anthropic-ai/claude-code/bin/claude[.exe]
+    native_bin = pkg_dir / "bin" / exe_name
+    try:
+        if native_bin.is_file() and native_bin.stat().st_size > 0:
+            return str(native_bin.resolve()), ""
+    except OSError:
+        pass
+
+    # 2. Platform-specific package under @anthropic-ai/claude-code-<platform>-<arch>
+    mach = (platform.machine() or "").strip().lower()
+    if mach in ("arm64", "aarch64"):
+        arch_tags: tuple[str, ...] = ("arm64",)
+    elif mach in ("amd64", "x86_64", "x64"):
+        arch_tags = ("x64",)
+    else:
+        arch_tags = ("x64", "arm64")
+
+    if IS_WINDOWS:
+        plat_pkgs = [f"claude-code-win32-{a}" for a in arch_tags]
+    elif sys.platform == "darwin":
+        plat_pkgs = [f"claude-code-darwin-{a}" for a in arch_tags]
+    else:
+        plat_pkgs = [f"claude-code-linux-{a}" for a in arch_tags] + [
+            f"claude-code-linux-{a}-musl" for a in arch_tags
+        ]
+
+    for scope_dir in (nm_dir / "@anthropic-ai", pkg_dir / "node_modules" / "@anthropic-ai"):
+        for plat_pkg in plat_pkgs:
+            for cand in (scope_dir / plat_pkg / exe_name, scope_dir / plat_pkg / "bin" / exe_name):
+                try:
+                    if cand.is_file() and cand.stat().st_size > 0:
+                        return str(cand.resolve()), ""
+                except OSError:
+                    continue
+
+    # 3. Classic cli.js (< v2.1) when Node.js is available
+    cli_js = pkg_dir / "cli.js"
+    try:
+        if cli_js.is_file() and _find_node_bin():
+            resolved = str(cli_js.resolve())
+            return resolved, resolved
+    except OSError:
+        pass
+    return "", ""
+
+
+def _unwrap_npm_shim_to_claude_entry(shim_path: Path) -> tuple[str, str]:
+    """Given `.../node_modules/.bin/claude.cmd` or `%APPDATA%/npm/claude.cmd`,
+    return direct `(entry_path, cli_js_path)` (native `bin/claude.exe` or `cli.js`)."""
     parent = shim_path.parent
     nm_candidates = [
         parent / "node_modules",
         parent.parent if parent.name == ".bin" else parent / "lib" / "node_modules",
     ]
     for nm in nm_candidates:
-        cand = nm / "@anthropic-ai" / "claude-code" / "cli.js"
-        try:
-            if cand.is_file():
-                return str(cand.resolve())
-        except OSError:
-            continue
-    return ""
+        entry, cli_js = _resolve_claude_pkg_entry(nm)
+        if entry:
+            return entry, cli_js
+    return "", ""
 
 
-def _read_claude_pkg_version(cli_js_path: str) -> str:
-    if not cli_js_path:
+def _unwrap_npm_shim_to_claude_js(shim_path: Path) -> str:
+    """Given `.../node_modules/.bin/claude.cmd` or `%APPDATA%/npm/claude.cmd`, return `cli.js` if present."""
+    _entry, cli_js = _unwrap_npm_shim_to_claude_entry(shim_path)
+    return cli_js
+
+
+def _read_claude_pkg_version(entry_path: str) -> str:
+    if not entry_path:
         return ""
     try:
-        pkg = Path(cli_js_path).parent / "package.json"
-        if pkg.is_file():
-            data = json.loads(pkg.read_text(encoding="utf-8"))
-            return str(data.get("version") or "").strip()[:80]
+        p = Path(entry_path)
+        pkg_candidates = (
+            p.parent / "package.json",
+            p.parent.parent / "package.json",
+            p.parent.parent / "claude-code" / "package.json",
+            p.parent.parent.parent / "claude-code" / "package.json",
+        )
+        for pkg in pkg_candidates:
+            if not pkg.is_file():
+                continue
+            try:
+                data = json.loads(pkg.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            pkg_name = str(data.get("name") or "").strip()
+            if pkg_name == "@anthropic-ai/claude-code" or pkg_name.startswith("@anthropic-ai/claude-code-"):
+                ver = str(data.get("version") or "").strip()[:80]
+                if ver:
+                    return ver
     except Exception:
         pass
     return ""
@@ -1716,10 +1973,10 @@ def _resolve_claude_details() -> tuple[str, str, str]:
         if low_name.endswith((".js", ".mjs", ".cjs")):
             s = str(cand_path)
             return s, s, source
-        if low_name.endswith((".cmd", ".bat")):
-            js_unwrapped = _unwrap_npm_shim_to_claude_js(cand_path)
-            if js_unwrapped:
-                return js_unwrapped, js_unwrapped, source
+        if low_name.endswith((".cmd", ".bat")) or (not IS_WINDOWS and cand_path.parent.name == ".bin"):
+            unwrapped, cli_js = _unwrap_npm_shim_to_claude_entry(cand_path)
+            if unwrapped:
+                return unwrapped, cli_js, source
         return str(cand_path), "", source
 
     configured = os.environ.get("HUB_CLAUDE_BIN", "").strip()
@@ -1732,9 +1989,9 @@ def _resolve_claude_details() -> tuple[str, str, str]:
             return _finalize_candidate(Path(w), "env")
 
     local_nm = CLAUDE_TOOLS_DIR / "node_modules"
-    local_js = local_nm / "@anthropic-ai" / "claude-code" / "cli.js"
-    if local_js.is_file() and _find_node_bin():
-        return str(local_js), str(local_js), "local"
+    local_entry, local_cli_js = _resolve_claude_pkg_entry(local_nm)
+    if local_entry:
+        return local_entry, local_cli_js, "local"
     local_shim = local_nm / ".bin" / ("claude.cmd" if IS_WINDOWS else "claude")
     if local_shim.is_file():
         return _finalize_candidate(local_shim, "local")
@@ -1745,9 +2002,9 @@ def _resolve_claude_details() -> tuple[str, str, str]:
         cands.append((real_home / ".local" / "bin" / "claude.exe", "user"))
         appdata = os.environ.get("APPDATA", "").strip()
         if appdata:
-            npm_js = Path(appdata) / "npm" / "node_modules" / "@anthropic-ai" / "claude-code" / "cli.js"
-            if npm_js.is_file() and _find_node_bin():
-                return str(npm_js), str(npm_js), "global_npm"
+            npm_entry, npm_cli_js = _resolve_claude_pkg_entry(Path(appdata) / "npm" / "node_modules")
+            if npm_entry:
+                return npm_entry, npm_cli_js, "global_npm"
             cands.append((Path(appdata) / "npm" / "claude.cmd", "global_npm"))
     else:
         cands.append((real_home / ".local" / "bin" / "claude", "user"))
@@ -1795,7 +2052,7 @@ def get_claude_cli_info(force_refresh: bool = False) -> dict[str, Any]:
         return dict(cached)
     path, cli_js, source = _resolve_claude_details()
     npm_ok = bool(_find_npm_bin())
-    pkg_ver = _read_claude_pkg_version(cli_js)
+    pkg_ver = _read_claude_pkg_version(cli_js or path)
     info: dict[str, Any] = {
         "installed": bool(path),
         "path": path,
@@ -1813,6 +2070,8 @@ def get_claude_cli_info(force_refresh: bool = False) -> dict[str, Any]:
             env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
             env["DISABLE_TELEMETRY"] = "1"
             env["BROWSER"] = "echo"
+            env["CUDA_VISIBLE_DEVICES"] = ""
+            env["ORT_DISABLE_ALL_GPU"] = "1"
             proc = subprocess.run(
                 build_claude_exec_argv(path, "--version"),
                 capture_output=True,

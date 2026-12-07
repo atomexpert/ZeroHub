@@ -206,6 +206,24 @@ def _parse_host_port_authority(authority: str) -> tuple[str, int]:
     return host, int(port)
 
 
+def _parse_optional_json_dict(raw_val: Any) -> Optional[dict[str, Any]]:
+    if isinstance(raw_val, dict):
+        return raw_val
+    txt = str(raw_val or "").strip()
+    if not txt:
+        return None
+    for candidate in (txt, urllib.parse.unquote(txt) if "%" in txt else ""):
+        if not candidate:
+            continue
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            continue
+    return None
+
+
 def _build_xray_stream_settings(
     *,
     host: str,
@@ -222,6 +240,7 @@ def _build_xray_stream_settings(
     service_name: str = "",
     mode: str = "",
     header_type: str = "",
+    extra_raw: Any = "",
     allow_insecure: bool = False,
 ) -> tuple[dict[str, Any], str, str]:
     net = (transport_raw or "tcp").strip().lower()
@@ -229,7 +248,9 @@ def _build_xray_stream_settings(
         xray_net = "xhttp"
     elif net in ("h2", "http"):
         xray_net = "http"
-    elif net in ("tcp", "ws", "grpc", "httpupgrade"):
+    elif net in ("tcp", "raw"):
+        xray_net = "tcp"
+    elif net in ("ws", "grpc", "httpupgrade"):
         xray_net = net
     else:
         raise ProxyConfigError(f"Неподдерживаемый транспорт Xray: {net}")
@@ -303,6 +324,9 @@ def _build_xray_stream_settings(
         xh_cfg: dict[str, Any] = {"path": path or "/", "mode": mode or "auto"}
         if ws_host:
             xh_cfg["host"] = ws_host
+        extra_dict = _parse_optional_json_dict(extra_raw)
+        if extra_dict is not None:
+            xh_cfg["extra"] = extra_dict
         stream["xhttpSettings"] = xh_cfg
     elif xray_net == "http":
         h2_cfg: dict[str, Any] = {"path": path or "/"}
@@ -396,7 +420,9 @@ def parse_proxy_spec(raw_spec: str) -> ParsedProxySpec:
             path=str(vm.get("path") or ""),
             ws_host=str(vm.get("host") or ""),
             service_name=str(vm.get("path") or ""),
+            mode=str(vm.get("mode") or ""),
             header_type=str(vm.get("type") or ""),
+            extra_raw=vm.get("extra"),
             allow_insecure=str(vm.get("allowInsecure") or "").lower() in ("1", "true"),
         )
         outbound = {
@@ -554,6 +580,7 @@ def parse_proxy_spec(raw_spec: str) -> ParsedProxySpec:
             service_name=_first_qs(qs, "serviceName"),
             mode=_first_qs(qs, "mode"),
             header_type=_first_qs(qs, "headerType"),
+            extra_raw=_first_qs(qs, "extra"),
             allow_insecure=_first_qs(qs, "allowInsecure", "insecure").lower() in ("1", "true"),
         )
         user_entry: dict[str, Any] = {
@@ -610,6 +637,7 @@ def parse_proxy_spec(raw_spec: str) -> ParsedProxySpec:
         service_name=_first_qs(qs, "serviceName"),
         mode=_first_qs(qs, "mode"),
         header_type=_first_qs(qs, "headerType"),
+        extra_raw=_first_qs(qs, "extra"),
         allow_insecure=_first_qs(qs, "allowInsecure", "insecure").lower() in ("1", "true"),
     )
     outbound = {
@@ -1115,15 +1143,31 @@ class _BridgeLoopRunner:
             self._thread = t
             return self._loop
 
-    def start_bridge(self, spec: ParsedProxySpec, *, enforce_non_admin_ssrf: bool) -> tuple[asyncio.AbstractServer, int]:
+    def start_bridge(
+        self,
+        spec: ParsedProxySpec,
+        *,
+        enforce_non_admin_ssrf: bool,
+        preferred_port: Optional[int] = None,
+    ) -> tuple[asyncio.AbstractServer, int]:
         loop = self.ensure_loop()
 
         async def _create() -> tuple[asyncio.AbstractServer, int]:
-            srv = await asyncio.start_server(
-                lambda r, w: _handle_local_bridge_client(r, w, spec, enforce_non_admin_ssrf),
-                host="127.0.0.1",
-                port=0,
-            )
+            bind_port = int(preferred_port) if preferred_port and int(preferred_port) > 0 else 0
+            try:
+                srv = await asyncio.start_server(
+                    lambda r, w: _handle_local_bridge_client(r, w, spec, enforce_non_admin_ssrf),
+                    host="127.0.0.1",
+                    port=bind_port,
+                )
+            except OSError:
+                if bind_port == 0:
+                    raise
+                srv = await asyncio.start_server(
+                    lambda r, w: _handle_local_bridge_client(r, w, spec, enforce_non_admin_ssrf),
+                    host="127.0.0.1",
+                    port=0,
+                )
             sock = srv.sockets[0]
             port = int(sock.getsockname()[1])
             return srv, port
@@ -1546,7 +1590,7 @@ class _ManagedTunnel:
 @dataclass
 class _RouteSpecEntry:
     owner_key: str
-    mode: str  # "system_auto" | "direct" | "global" | "custom"
+    mode: str  # "system_auto" | "direct" | "global" | "custom" | "subscription"
     raw_spec: str = ""
     safe_label: str = ""
     corrupted: bool = False
@@ -1557,6 +1601,14 @@ _ROUTER_LOCK = threading.RLock()
 _TUNNEL_OP_LOCK = threading.Lock()
 _INITIALIZED: bool = False
 _GLOBAL_ENTRY = _RouteSpecEntry(owner_key="global", mode="system_auto")
+_GLOBAL_SAVED_CUSTOM_LABEL: str = ""
+_GLOBAL_HAS_SAVED_CUSTOM: bool = False
+_GLOBAL_SUB_PORT: Optional[int] = None
+_GLOBAL_SUB_TUNNEL: Optional[_ManagedTunnel] = None
+_GLOBAL_SUB_ACTIVE_NODE_KEY: str = ""
+_GLOBAL_SUB_ACTIVE_LABEL: str = ""
+_GLOBAL_SUB_ACTIVE_SPEC: str = ""
+_GLOBAL_SUB_ACTIVE_CONFIG_HASH: str = ""
 _ACTIVE_AGY_PROFILE_ID: str = ""
 _ROUTE_ENTRIES: dict[str, _RouteSpecEntry] = {}
 _MANAGED_TUNNELS: dict[str, _ManagedTunnel] = {}
@@ -1573,9 +1625,33 @@ def _allocate_free_loopback_port() -> int:
         return int(s.getsockname()[1])
 
 
+def _can_bind_loopback_port(port: int) -> bool:
+    if not port or int(port) <= 0:
+        return False
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            s.bind(("127.0.0.1", int(port)))
+            return True
+    except OSError:
+        return False
+
+
+def _wait_port_release_sync(port: int, timeout: float = 0.6) -> bool:
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    while time.monotonic() < deadline:
+        if _can_bind_loopback_port(port):
+            return True
+        time.sleep(0.03)
+    return _can_bind_loopback_port(port)
+
+
 def _is_local_port_open(port: int, timeout: float = 0.2) -> bool:
     try:
-        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(("127.0.0.1", int(port)))
             return True
     except OSError:
         return False
@@ -1652,15 +1728,8 @@ def build_xray_config_json(parsed: ParsedProxySpec, local_port: int) -> dict[str
     }
 
 
-def _spawn_xray_tunnel_sync(parsed: ParsedProxySpec) -> _ManagedTunnel:
-    xray_bin = resolve_xray_bin()
-    if not xray_bin:
-        raise ProxyRouteError(
-            "Для запуска профиля VLESS / VMess / Trojan / Shadowsocks требуется Xray-core. "
-            "Откройте Настройки → Сеть и нажмите «Установить Xray-core»."
-        )
+def _spawn_xray_tunnel_on_port_sync(parsed: ParsedProxySpec, xray_bin: str, local_port: int) -> _ManagedTunnel:
     assert parsed.xray_outbound is not None
-    local_port = _allocate_free_loopback_port()
     xray_cfg = build_xray_config_json(parsed, local_port)
     cfg_bytes = json.dumps(xray_cfg, ensure_ascii=False).encode("utf-8")
 
@@ -1760,6 +1829,32 @@ def _spawn_xray_tunnel_sync(parsed: ParsedProxySpec) -> _ManagedTunnel:
         label=parsed.safe_label,
         proc=proc,
     )
+
+
+def _spawn_xray_tunnel_sync(
+    parsed: ParsedProxySpec,
+    *,
+    preferred_port: Optional[int] = None,
+) -> _ManagedTunnel:
+    xray_bin = resolve_xray_bin()
+    if not xray_bin:
+        raise ProxyRouteError(
+            "Для запуска профиля VLESS / VMess / Trojan / Shadowsocks требуется Xray-core. "
+            "Откройте Настройки → Сеть и нажмите «Установить Xray-core»."
+        )
+    if preferred_port and int(preferred_port) > 0 and _can_bind_loopback_port(int(preferred_port)):
+        try:
+            return _spawn_xray_tunnel_on_port_sync(parsed, xray_bin, int(preferred_port))
+        except ProxyRouteError:
+            # Retry once on a fresh loopback port only if preferred_port became occupied externally
+            if _can_bind_loopback_port(int(preferred_port)):
+                raise
+            logger.warning(
+                "Preferred subscription loopback port %s became occupied; falling back to a new free port",
+                preferred_port,
+            )
+    local_port = _allocate_free_loopback_port()
+    return _spawn_xray_tunnel_on_port_sync(parsed, xray_bin, local_port)
 
 
 _PIPE_DRAIN_TAIL_LINES = 40
@@ -1878,6 +1973,241 @@ def _ensure_tunnel_for_spec_sync(
         return new_tun.proxy_url
 
 
+def select_subscription_startup_node(
+    policy: dict[str, Any],
+    subscriptions: list[dict[str, Any]],
+) -> Optional[dict[str, str]]:
+    """Select the initial node for global `subscription` mode without any network/DNS calls.
+
+    Order:
+      1) Valid `last_good_spec` from DB (if `last_good_node_key` is in enabled subs, or if
+         enabled subscriptions exist and `last_good_spec` parses cleanly),
+      2) First node in `priority_keys` found among enabled subscriptions,
+      3) First valid node of the first enabled subscription.
+    """
+    enabled_subs = [s for s in (subscriptions or []) if isinstance(s, dict) and s.get("enabled", True)]
+    enabled_nodes_by_key: dict[str, dict[str, Any]] = {}
+    ordered_enabled_nodes: list[dict[str, Any]] = []
+    for sub in enabled_subs:
+        for node in sub.get("nodes") or []:
+            if not isinstance(node, dict):
+                continue
+            nk = str(node.get("node_key") or "").strip()
+            rs = str(node.get("raw_spec") or "").strip()
+            if not nk or not rs:
+                continue
+            if nk not in enabled_nodes_by_key:
+                enabled_nodes_by_key[nk] = node
+                ordered_enabled_nodes.append(node)
+
+    def _try_candidate(node_key: str, raw_spec: str, fallback_label: str = "") -> Optional[dict[str, str]]:
+        clean_spec = str(raw_spec or "").strip()
+        if not clean_spec:
+            return None
+        try:
+            parsed = parse_proxy_spec(clean_spec)
+            validate_proxy_target_security(parsed.host, parsed.port, is_admin=True, resolve_dns=False)
+        except Exception:
+            return None
+        return {
+            "node_key": str(node_key or "").strip(),
+            "raw_spec": clean_spec,
+            "safe_label": str(fallback_label or "").strip() or parsed.safe_label,
+        }
+
+    # 1) Encrypted last_good_spec cache (power outage / cold start fast path)
+    lg_spec = str((policy or {}).get("last_good_spec") or "").strip()
+    lg_key = str((policy or {}).get("last_good_node_key") or "").strip()
+    lg_label = str((policy or {}).get("last_good_label") or "").strip()
+    if lg_spec and (lg_key in enabled_nodes_by_key or len(enabled_subs) > 0):
+        if lg_key and lg_key in enabled_nodes_by_key:
+            n = enabled_nodes_by_key[lg_key]
+            cand = _try_candidate(lg_key, str(n.get("raw_spec") or ""), str(n.get("safe_label") or lg_label))
+            if cand is not None:
+                return cand
+        cand = _try_candidate(lg_key, lg_spec, lg_label)
+        if cand is not None:
+            return cand
+
+    # 2) First valid node from priority_keys among enabled subscriptions
+    for pkey in (policy or {}).get("priority_keys") or []:
+        n = enabled_nodes_by_key.get(str(pkey or "").strip())
+        if not n:
+            continue
+        cand = _try_candidate(str(n.get("node_key") or ""), str(n.get("raw_spec") or ""), str(n.get("safe_label") or ""))
+        if cand is not None:
+            return cand
+
+    # 3) First valid node of the first enabled subscription
+    for n in ordered_enabled_nodes:
+        cand = _try_candidate(str(n.get("node_key") or ""), str(n.get("raw_spec") or ""), str(n.get("safe_label") or ""))
+        if cand is not None:
+            return cand
+
+    return None
+
+
+def get_global_subscription_runtime_state() -> dict[str, Any]:
+    """Thread-safe snapshot of the active global subscription tunnel (zero secrets)."""
+    with _ROUTER_LOCK:
+        tun = _GLOBAL_SUB_TUNNEL
+        alive = bool(tun is not None and tun.is_alive())
+        return {
+            "mode": _GLOBAL_ENTRY.mode if _INITIALIZED else "system_auto",
+            "active_node_key": _GLOBAL_SUB_ACTIVE_NODE_KEY,
+            "active_label": _GLOBAL_SUB_ACTIVE_LABEL,
+            "active_config_hash": _GLOBAL_SUB_ACTIVE_CONFIG_HASH,
+            "local_port": int(tun.local_port) if alive and tun is not None else int(_GLOBAL_SUB_PORT or 0),
+            "proxy_url": tun.proxy_url if alive and tun is not None else "",
+            "tunnel_alive": alive,
+        }
+
+
+def switch_global_subscription_tunnel_sync(
+    raw_spec: str,
+    *,
+    node_key: str = "",
+    safe_label: str = "",
+    force_restart: bool = False,
+) -> dict[str, Any]:
+    """Atomically switch the global subscription tunnel onto a new node keeping `_GLOBAL_SUB_PORT` stable."""
+    global _GLOBAL_SUB_PORT, _GLOBAL_SUB_TUNNEL
+    global _GLOBAL_SUB_ACTIVE_NODE_KEY, _GLOBAL_SUB_ACTIVE_LABEL, _GLOBAL_SUB_ACTIVE_SPEC, _GLOBAL_SUB_ACTIVE_CONFIG_HASH
+
+    clean_spec = str(raw_spec or "").strip()
+    try:
+        parsed = parse_proxy_spec(clean_spec)
+        validate_proxy_target_security(parsed.host, parsed.port, is_admin=True, resolve_dns=False)
+    except ProxyConfigError as exc:
+        raise ProxyRouteError(f"Ошибка конфигурации узла подписки: {exc}") from exc
+
+    if parsed.needs_xray and not resolve_xray_bin():
+        raise ProxyRouteError(
+            "Для запуска узла VLESS / VMess / Trojan / Shadowsocks требуется Xray-core. "
+            "Откройте Настройки → Сеть и нажмите «Скачать Xray-core»."
+        )
+
+    eff_label = (str(safe_label or "").strip() or parsed.safe_label).strip()
+    clean_nk = str(node_key or "").strip()
+
+    with _TUNNEL_OP_LOCK:
+        # Plain unauthenticated HTTP/HTTPS proxy node
+        if not parsed.needs_xray and not parsed.needs_local_bridge:
+            old_tun: Optional[_ManagedTunnel] = None
+            with _ROUTER_LOCK:
+                old_tun = _GLOBAL_SUB_TUNNEL
+                _GLOBAL_SUB_TUNNEL = None
+                _GLOBAL_SUB_ACTIVE_NODE_KEY = clean_nk
+                _GLOBAL_SUB_ACTIVE_LABEL = eff_label
+                _GLOBAL_SUB_ACTIVE_SPEC = clean_spec
+                _GLOBAL_SUB_ACTIVE_CONFIG_HASH = parsed.config_hash
+                if _GLOBAL_ENTRY.mode == "subscription":
+                    _GLOBAL_ENTRY.raw_spec = clean_spec
+                    _GLOBAL_ENTRY.safe_label = eff_label
+                    _GLOBAL_ENTRY.corrupted = False
+            if old_tun is not None:
+                _stop_tunnel_instance(old_tun)
+            return {
+                "proxy_url": parsed.direct_proxy_url,
+                "local_port": 0,
+                "node_key": clean_nk,
+                "safe_label": eff_label,
+                "config_hash": parsed.config_hash,
+                "restarted": True,
+            }
+
+        with _ROUTER_LOCK:
+            existing = _GLOBAL_SUB_TUNNEL
+            if (
+                not force_restart
+                and existing is not None
+                and existing.config_hash == parsed.config_hash
+                and existing.is_alive()
+                and _is_local_port_open(existing.local_port, timeout=0.15)
+            ):
+                _GLOBAL_SUB_ACTIVE_NODE_KEY = clean_nk or _GLOBAL_SUB_ACTIVE_NODE_KEY
+                _GLOBAL_SUB_ACTIVE_LABEL = eff_label
+                _GLOBAL_SUB_ACTIVE_SPEC = clean_spec
+                _GLOBAL_SUB_ACTIVE_CONFIG_HASH = parsed.config_hash
+                if _GLOBAL_ENTRY.mode == "subscription":
+                    _GLOBAL_ENTRY.raw_spec = clean_spec
+                    _GLOBAL_ENTRY.safe_label = eff_label
+                    _GLOBAL_ENTRY.corrupted = False
+                return {
+                    "proxy_url": existing.proxy_url,
+                    "local_port": existing.local_port,
+                    "node_key": _GLOBAL_SUB_ACTIVE_NODE_KEY,
+                    "safe_label": eff_label,
+                    "config_hash": parsed.config_hash,
+                    "restarted": False,
+                }
+            old_tun = _GLOBAL_SUB_TUNNEL
+            _GLOBAL_SUB_TUNNEL = None
+            preferred_port = _GLOBAL_SUB_PORT
+
+        if old_tun is not None:
+            _stop_tunnel_instance(old_tun)
+            if preferred_port:
+                _wait_port_release_sync(preferred_port, timeout=0.6)
+
+        if not preferred_port:
+            preferred_port = _allocate_free_loopback_port()
+
+        if parsed.needs_xray:
+            new_tun = _spawn_xray_tunnel_sync(parsed, preferred_port=preferred_port)
+        else:
+            srv, b_port = _BRIDGE_RUNNER.start_bridge(
+                parsed,
+                enforce_non_admin_ssrf=False,
+                preferred_port=preferred_port,
+            )
+            new_tun = _ManagedTunnel(
+                config_hash=parsed.config_hash,
+                kind="bridge",
+                local_port=b_port,
+                proxy_url=f"http://127.0.0.1:{b_port}",
+                label=eff_label,
+                bridge_server=srv,
+            )
+
+        with _ROUTER_LOCK:
+            _GLOBAL_SUB_PORT = new_tun.local_port
+            _GLOBAL_SUB_TUNNEL = new_tun
+            _GLOBAL_SUB_ACTIVE_NODE_KEY = clean_nk
+            _GLOBAL_SUB_ACTIVE_LABEL = eff_label
+            _GLOBAL_SUB_ACTIVE_SPEC = clean_spec
+            _GLOBAL_SUB_ACTIVE_CONFIG_HASH = parsed.config_hash
+            if _GLOBAL_ENTRY.mode == "subscription":
+                _GLOBAL_ENTRY.raw_spec = clean_spec
+                _GLOBAL_ENTRY.safe_label = eff_label
+                _GLOBAL_ENTRY.corrupted = False
+
+        return {
+            "proxy_url": new_tun.proxy_url,
+            "local_port": new_tun.local_port,
+            "node_key": clean_nk,
+            "safe_label": eff_label,
+            "config_hash": parsed.config_hash,
+            "restarted": True,
+        }
+
+
+async def switch_global_subscription_tunnel(
+    raw_spec: str,
+    *,
+    node_key: str = "",
+    safe_label: str = "",
+    force_restart: bool = False,
+) -> dict[str, Any]:
+    return await asyncio.to_thread(
+        switch_global_subscription_tunnel_sync,
+        raw_spec,
+        node_key=node_key,
+        safe_label=safe_label,
+        force_restart=force_restart,
+    )
+
+
 def _ensure_effective_entry_sync(entry: _RouteSpecEntry) -> Optional[str]:
     if entry.mode == "direct":
         to_stop = None
@@ -1901,6 +2231,26 @@ def _ensure_effective_entry_sync(entry: _RouteSpecEntry) -> Optional[str]:
         except Exception:
             # System auto proxy may have an unusual format; pass raw HTTP if safe
             return detected if detected.lower().startswith(("http://", "https://")) else None
+
+    if entry.mode == "subscription":
+        raw = entry.raw_spec.strip()
+        if entry.corrupted or not raw:
+            raise ProxyRouteError(
+                "Режим подписок Xray активен, но нет доступных узлов (защита Fail-Closed заблокировала прямой выход)."
+            )
+        with _ROUTER_LOCK:
+            tun = _GLOBAL_SUB_TUNNEL
+            nk = _GLOBAL_SUB_ACTIVE_NODE_KEY
+            lbl = entry.safe_label or _GLOBAL_SUB_ACTIVE_LABEL
+            if (
+                tun is not None
+                and tun.is_alive()
+                and _GLOBAL_SUB_ACTIVE_SPEC == raw
+                and _is_local_port_open(tun.local_port, timeout=0.15)
+            ):
+                return tun.proxy_url
+        res = switch_global_subscription_tunnel_sync(raw, node_key=nk, safe_label=lbl)
+        return str(res["proxy_url"])
 
     if entry.mode == "custom":
         if entry.corrupted or not entry.raw_spec.strip():
@@ -1969,6 +2319,16 @@ def resolve_proxy_sync(
                 except Exception:
                     return None
             return det
+        if entry.mode == "subscription":
+            if entry.corrupted or not entry.raw_spec.strip():
+                raise ProxyRouteError(
+                    "Режим подписок Xray активен, но нет доступных узлов (Fail-Closed)"
+                )
+            if _GLOBAL_SUB_TUNNEL is not None and _GLOBAL_SUB_TUNNEL.is_alive():
+                return _GLOBAL_SUB_TUNNEL.proxy_url
+            parsed = parse_proxy_spec(entry.raw_spec)
+            if not parsed.needs_xray and not parsed.needs_local_bridge:
+                return parsed.direct_proxy_url
         if entry.mode == "custom":
             if entry.corrupted or not entry.raw_spec.strip():
                 raise ProxyRouteError("Маршрут прокси повреждён или не настроен (Fail-Closed)")
@@ -2043,19 +2403,40 @@ async def ensure_proxy_for_context(
 async def reload_routes_from_db(*, warm_active_tunnels: bool = True) -> None:
     """Synchronize in-memory routing table with SQLite and stop orphaned tunnels."""
     global _INITIALIZED, _GLOBAL_ENTRY, _ACTIVE_AGY_PROFILE_ID
+    global _GLOBAL_SAVED_CUSTOM_LABEL, _GLOBAL_HAS_SAVED_CUSTOM
+    global _GLOBAL_SUB_TUNNEL, _GLOBAL_SUB_ACTIVE_NODE_KEY, _GLOBAL_SUB_ACTIVE_LABEL, _GLOBAL_SUB_ACTIVE_SPEC, _GLOBAL_SUB_ACTIVE_CONFIG_HASH
 
     from . import database
 
     bundle = await database.list_all_custom_proxy_routes_for_router()
     g_cfg = bundle["global"]
+    g_mode = str(g_cfg.get("mode") or "system_auto")
     g_entry = _RouteSpecEntry(
         owner_key="global",
-        mode=str(g_cfg.get("mode") or "system_auto"),
+        mode=g_mode,
         raw_spec=str(g_cfg.get("proxy_spec") or ""),
         safe_label=str(g_cfg.get("proxy_label") or ""),
         corrupted=bool(g_cfg.get("spec_corrupted", False)),
         is_admin=True,
     )
+
+    sub_candidate: Optional[dict[str, str]] = None
+    if g_mode == "subscription":
+        sub_candidate = select_subscription_startup_node(
+            bundle.get("subscription_policy") or {},
+            bundle.get("subscriptions") or [],
+        )
+        if sub_candidate is not None:
+            g_entry.raw_spec = sub_candidate["raw_spec"]
+            g_entry.safe_label = sub_candidate["safe_label"]
+            g_entry.corrupted = False
+        else:
+            g_entry.raw_spec = ""
+            g_entry.safe_label = ""
+            g_entry.corrupted = False
+            logger.warning(
+                "Global proxy mode is 'subscription', but no enabled subscription nodes are available yet"
+            )
 
     new_entries: dict[str, _RouteSpecEntry] = {}
     active_agy_id = str(bundle.get("active_agy_profile_id") or "")
@@ -2076,7 +2457,30 @@ async def reload_routes_from_db(*, warm_active_tunnels: bool = True) -> None:
 
     with _ROUTER_LOCK:
         _GLOBAL_ENTRY = g_entry
+        _GLOBAL_SAVED_CUSTOM_LABEL = str(g_cfg.get("custom_label") or "")
+        _GLOBAL_HAS_SAVED_CUSTOM = bool(g_cfg.get("has_custom_spec", False))
         _ACTIVE_AGY_PROFILE_ID = active_agy_id
+
+        if g_entry.mode != "subscription":
+            if _GLOBAL_SUB_TUNNEL is not None:
+                to_stop.append(_GLOBAL_SUB_TUNNEL)
+                _GLOBAL_SUB_TUNNEL = None
+            _GLOBAL_SUB_ACTIVE_NODE_KEY = ""
+            _GLOBAL_SUB_ACTIVE_LABEL = ""
+            _GLOBAL_SUB_ACTIVE_SPEC = ""
+            _GLOBAL_SUB_ACTIVE_CONFIG_HASH = ""
+        elif sub_candidate is None:
+            if _GLOBAL_SUB_TUNNEL is not None:
+                to_stop.append(_GLOBAL_SUB_TUNNEL)
+                _GLOBAL_SUB_TUNNEL = None
+            _GLOBAL_SUB_ACTIVE_NODE_KEY = ""
+            _GLOBAL_SUB_ACTIVE_LABEL = ""
+            _GLOBAL_SUB_ACTIVE_SPEC = ""
+            _GLOBAL_SUB_ACTIVE_CONFIG_HASH = ""
+        else:
+            _GLOBAL_SUB_ACTIVE_NODE_KEY = sub_candidate["node_key"]
+            _GLOBAL_SUB_ACTIVE_LABEL = sub_candidate["safe_label"]
+            _GLOBAL_SUB_ACTIVE_SPEC = sub_candidate["raw_spec"]
 
         # Preserve ephemeral `pending:*` / `probe:*` owners currently in flight
         kept_ephemeral = {
@@ -2087,12 +2491,12 @@ async def reload_routes_from_db(*, warm_active_tunnels: bool = True) -> None:
         _ROUTE_ENTRIES.update(new_entries)
         _INITIALIZED = True
 
-        # Detach any owners that were deleted or switched back to `global` / `direct`
+        # Detach any owners that were deleted or switched back to `global` / `direct` / `subscription`
         for ow in list(_OWNER_TO_HASH.keys()):
             if ow.startswith(("pending:", "probe:")):
                 continue
             if ow == "global":
-                if g_entry.mode == "direct":
+                if g_entry.mode in ("direct", "subscription"):
                     stopped = _detach_owner_locked("global")
                     if stopped:
                         to_stop.append(stopped)
@@ -2142,6 +2546,16 @@ async def reload_routes_from_db(*, warm_active_tunnels: bool = True) -> None:
     for tun in to_stop:
         await asyncio.to_thread(_stop_tunnel_instance, tun)
 
+    if warm_active_tunnels and g_mode == "subscription" and sub_candidate is not None:
+        try:
+            await switch_global_subscription_tunnel(
+                sub_candidate["raw_spec"],
+                node_key=sub_candidate["node_key"],
+                safe_label=sub_candidate["safe_label"],
+            )
+        except Exception as exc:
+            logger.warning("Warm-up of global subscription tunnel deferred/failed: %s", exc)
+
     for w_ent in warm_targets:
         try:
             await asyncio.to_thread(_ensure_effective_entry_sync, w_ent)
@@ -2155,9 +2569,21 @@ async def initialize_from_db() -> None:
 
 async def shutdown_all_tunnels() -> None:
     """Gracefully terminate all managed `xray.exe` instances and local SOCKS5/HTTP bridges."""
-    global _INITIALIZED
+    global _INITIALIZED, _GLOBAL_SUB_PORT, _GLOBAL_SUB_TUNNEL
+    global _GLOBAL_SUB_ACTIVE_NODE_KEY, _GLOBAL_SUB_ACTIVE_LABEL, _GLOBAL_SUB_ACTIVE_SPEC, _GLOBAL_SUB_ACTIVE_CONFIG_HASH
+    global _GLOBAL_SAVED_CUSTOM_LABEL, _GLOBAL_HAS_SAVED_CUSTOM
     with _ROUTER_LOCK:
         tunnels = list(_MANAGED_TUNNELS.values())
+        if _GLOBAL_SUB_TUNNEL is not None:
+            tunnels.append(_GLOBAL_SUB_TUNNEL)
+            _GLOBAL_SUB_TUNNEL = None
+        _GLOBAL_SUB_PORT = None
+        _GLOBAL_SUB_ACTIVE_NODE_KEY = ""
+        _GLOBAL_SUB_ACTIVE_LABEL = ""
+        _GLOBAL_SUB_ACTIVE_SPEC = ""
+        _GLOBAL_SUB_ACTIVE_CONFIG_HASH = ""
+        _GLOBAL_SAVED_CUSTOM_LABEL = ""
+        _GLOBAL_HAS_SAVED_CUSTOM = False
         _MANAGED_TUNNELS.clear()
         _OWNER_TO_HASH.clear()
         _ROUTE_ENTRIES.clear()
@@ -2193,9 +2619,25 @@ def get_proxy_status_payload(*, is_admin: bool, probe_xray_version: bool = True)
 
     with _ROUTER_LOCK:
         mode = _GLOBAL_ENTRY.mode if _INITIALIZED else "system_auto"
-        custom_label = _GLOBAL_ENTRY.safe_label if _INITIALIZED else ""
-        has_custom = bool(_GLOBAL_ENTRY.raw_spec or custom_label) if _INITIALIZED else False
+        custom_label = _GLOBAL_SAVED_CUSTOM_LABEL if _INITIALIZED else ""
+        if mode == "custom" and not custom_label and _INITIALIZED:
+            custom_label = _GLOBAL_ENTRY.safe_label
+        has_custom = (
+            bool(_GLOBAL_HAS_SAVED_CUSTOM or (mode == "custom" and (_GLOBAL_ENTRY.raw_spec or custom_label)))
+            if _INITIALIZED
+            else False
+        )
         tunnels_count = sum(1 for t in _MANAGED_TUNNELS.values() if t.is_alive())
+        sub_alive = bool(_GLOBAL_SUB_TUNNEL is not None and _GLOBAL_SUB_TUNNEL.is_alive())
+        if sub_alive:
+            tunnels_count += 1
+        sub_node_key = _GLOBAL_SUB_ACTIVE_NODE_KEY if _INITIALIZED else ""
+        sub_label = _GLOBAL_SUB_ACTIVE_LABEL if _INITIALIZED else ""
+        sub_port = (
+            int(_GLOBAL_SUB_TUNNEL.local_port)
+            if sub_alive and _GLOBAL_SUB_TUNNEL is not None
+            else int(_GLOBAL_SUB_PORT or 0)
+        )
 
     sys_raw = config.detect_system_proxy()
     sys_safe = _format_detected_proxy_safe(sys_raw)
@@ -2204,6 +2646,8 @@ def get_proxy_status_payload(*, is_admin: bool, probe_xray_version: bool = True)
         eff_label = "Выкл (Напрямую)"
     elif mode == "custom":
         eff_label = f"Свой: {custom_label or 'настроен'}"
+    elif mode == "subscription":
+        eff_label = f"Подписка: {sub_label}" if sub_label else "Подписки Xray (нет активного узла)"
     else:
         eff_label = f"Авто: {sys_safe}" if sys_safe else "Авто: Напрямую (системный прокси выкл.)"
 
@@ -2215,6 +2659,9 @@ def get_proxy_status_payload(*, is_admin: bool, probe_xray_version: bool = True)
         "effective_label": eff_label,
         "xray": xray_info,
         "active_tunnels_count": tunnels_count,
+        "active_sub_node_key": sub_node_key,
+        "active_sub_label": sub_label,
+        "subscription_port": sub_port,
     }
 
 
@@ -2329,14 +2776,38 @@ async def probe_proxy_route(
     try:
         # Case 1: Explicit draft `mode` supplied from modal
         if clean_mode:
-            if clean_mode in ("system_auto", "direct") and not is_admin:
-                raise ProxyConfigError("Режимы системного прокси и прямого выхода сервера доступны только администратору")
+            if clean_mode in ("system_auto", "direct", "subscription") and not is_admin:
+                raise ProxyConfigError("Режимы системного прокси, подписок Xray и прямого выхода сервера доступны только администратору")
 
             if clean_mode == "global":
                 mask_global_for_non_admin = not is_admin
                 proxy_url = await ensure_proxy_for_context("global")
                 st = get_proxy_status_payload(is_admin=is_admin, probe_xray_version=False)
                 route_label = str(st.get("effective_label") or "Глобальный маршрут сервера")
+            elif clean_mode == "subscription":
+                st = get_proxy_status_payload(is_admin=True, probe_xray_version=False)
+                if st.get("mode") == "subscription":
+                    proxy_url = await ensure_proxy_for_context("global")
+                    st_after = get_proxy_status_payload(is_admin=True, probe_xray_version=False)
+                    route_label = str(st_after.get("effective_label") or "Подписки Xray")
+                else:
+                    pol = await database.get_xray_subscription_policy(include_decrypted_last_good=True)
+                    subs = await database.list_xray_subscriptions(
+                        enabled_only=True,
+                        include_decrypted_url=False,
+                        include_decrypted_nodes=True,
+                    )
+                    cand = select_subscription_startup_node(pol, subs)
+                    if not cand:
+                        raise ProxyConfigError("Добавьте хотя бы одну подписку Xray с поддерживаемыми узлами для проверки")
+                    route_label = f"Подписка: {cand['safe_label']}"
+                    proxy_url = await ensure_proxy_for_context(
+                        "global",
+                        pending_owner=temp_owner,
+                        pending_mode="custom",
+                        pending_spec=cand["raw_spec"],
+                        is_admin=True,
+                    )
             elif clean_mode in ("system_auto", "direct"):
                 proxy_url = await ensure_proxy_for_context(
                     "global",

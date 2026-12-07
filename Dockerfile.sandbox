@@ -15,7 +15,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl git build-essential pkg-config libssl-dev \
-    python3 python3-pip python3-venv python3-openpyxl python3-requests \
+    python3 python3-pip python3-venv python3-pytest python3-openpyxl python3-requests \
     python3-bs4 python3-lxml python3-yaml \
     unzip zip jq sqlite3 ripgrep file procps psmisc iproute2 \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
@@ -30,7 +30,9 @@ RUN (id -u ubuntu >/dev/null 2>&1 && userdel -r ubuntu || true) \
     && useradd -m -s /bin/bash -u 1000 dev \
     && mkdir -p /workspace /uploads /home/dev/.cache/npm /home/dev/.cache/pip /home/dev/.local/share/pnpm/store \
     && chown -R dev:dev /workspace /uploads /home/dev \
-    && chmod -R a+rwX /home/dev /uploads
+    && chmod -R a+rwX /home/dev /uploads \
+    && git config --system --add safe.directory '*' \
+    && chmod a+r /etc/gitconfig
 
 USER dev
 WORKDIR /workspace

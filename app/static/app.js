@@ -161,6 +161,19 @@
     lastProjectName: localStorage.getItem("agy_hub_last_project") || localStorage.getItem("agy_hub_project") || "",
     newActionMenuOpen: false,
     welcomeProjMenuOpen: false,
+    hubAgents: {
+      list: [],
+      presets: [],
+      canUseStdio: false,
+      loaded: false,
+      loading: false,
+      popoverOpen: false,
+      editingId: "",
+      testAgentId: "",
+      saving: false,
+      syncingIds: new Set(),
+      draftOverride: null,
+    },
     openTabs: [],
     activeChatId: null,
     activeChat: null,
@@ -170,6 +183,7 @@
     contextStats: null,
     generatingChats: new Set(),
     localGenStartedAt: new Map(),
+    lastStreamEventAt: new Map(),
     recentlyFinishedAt: new Map(),
     uploadingChats: new Set(),
     compactingChats: new Set(),
@@ -268,6 +282,24 @@
       regenRequestInFlight: false,
       maxRulesBytes: 12000,
       activeTab: "config",
+      rulesMode: "mcp",
+      catalogTarget: "chat",
+      catalogQuery: "",
+      catalogSort: "popular",
+      catalogFilters: {
+        pinned: false,
+        tools: false,
+        unmoderated: false,
+        reasoning: false,
+        free: false,
+      },
+      catalogItems: [],
+      catalogTotalMatched: 0,
+      catalogLoading: false,
+      catalogLoadedOnce: false,
+      catalogTimer: null,
+      catalogById: {},
+      preferredEffort: "auto",
       loadedOnce: false,
       loading: false,
       saving: false,
@@ -504,6 +536,8 @@
       bookmarkCount: 0,
       totalMsgBookmarks: 0,
       eligible: false,
+      dirty: false,
+      lightTurnCount: 0,
       activeTurnNum: 1,
       activeHeadingKey: "",
       lastAtTopEdge: false,
@@ -655,16 +689,10 @@
       status: "connecting", // 'connecting' | 'listening' | 'thinking' | 'speaking' | 'muted'
       muted: false,
       chatId: "",
-      turboModel: "gemini-3.8-flash-low",
-      ttsVoice: "ru-RU-DmitryNeural",
-      ttsRate: "1.15",
+      turboModel: "chatgpt_voice",
+      voiceId: "marin",
       prefsLoadedKey: "",
       serverLiveCallReady: false,
-      serverFallbackTimer: null,
-      clientVadFallback: false,
-      clientVadActiveSpeechMs: 0,
-      clientVadSilenceMs: 0,
-      clientVadLastFrameAt: 0,
       voiceWs: null,
       wsConnected: false,
       wsReconnectTimer: null,
@@ -680,19 +708,8 @@
       playbackAnalyser: null,
       nextStartTime: 0,
       activeSources: new Set(),
-      pendingAudioBySeq: new Map(),
-      expectedSeq: 0,
-      decodingCount: 0,
-      chunksReceivedForTurn: 0,
-      awaitingTurnResponse: false,
-      activeTurnMsgId: null,
-      liveTtsDoneForTurn: false,
-      speakingCooldownUntil: 0,
-      preRollPcmRing: [],
-      bargeInLoudFrames: 0,
-      bargeInLoudSince: 0,
+      chunksPlayedCount: 0,
       subtitleText: "",
-      lastPartialText: "",
       wakeLock: null,
       startTime: 0,
       timerId: null,
@@ -703,7 +720,19 @@
       canvasResizeHandler: null,
       waveBars: null,
       waveTargets: null,
-      utteranceSendChain: Promise.resolve(),
+      nativeCapabilities: {
+        loaded: false,
+        voiceReady: false,
+        activeTransport: "none",
+        openaiRealtime: false,
+        openrouterAudio: false,
+        openaiVoice: "marin",
+        openaiVoices: ["marin", "cedar", "ash", "coral", "sage", "verse", "shimmer", "alloy"],
+        config: null,
+      },
+      nativeMinTurnSeq: 1,
+      nativeActiveTurnSeq: 1,
+      nativeFirstChunkOfTurn: true,
     },
   };
 
@@ -783,6 +812,49 @@
     newActionMenuBtn: $("newActionMenuBtn"),
     newActionPopover: $("newActionPopover"),
     welcomeProjPopover: $("welcomeProjPopover"),
+    activeAgentsBar: $("activeAgentsBar"),
+    chatAgentsBtn: $("chatAgentsBtn"),
+    chatAgentsBtnCount: $("chatAgentsBtnCount"),
+    chatAgentsPopover: $("chatAgentsPopover"),
+    projDefaultAgentsCard: $("projDefaultAgentsCard"),
+    projDefaultAgentsList: $("projDefaultAgentsList"),
+    projDefaultAgentsStatus: $("projDefaultAgentsStatus"),
+    saveProjDefaultAgentsBtn: $("saveProjDefaultAgentsBtn"),
+    openAgentsModalFromProjBtn: $("openAgentsModalFromProjBtn"),
+    settingsAgentsCard: $("settingsAgentsCard"),
+    settingsAgentsCountBadge: $("settingsAgentsCountBadge"),
+    openAgentsModalFromSettingsBtn: $("openAgentsModalFromSettingsBtn"),
+    agentsModal: $("agentsModal"),
+    agentPresetsBar: $("agentPresetsBar"),
+    agentNewCustomBtn: $("agentNewCustomBtn"),
+    agentsCatalogList: $("agentsCatalogList"),
+    agentTestSearchSelect: $("agentTestSearchSelect"),
+    agentTestSearchInput: $("agentTestSearchInput"),
+    agentTestSearchBtn: $("agentTestSearchBtn"),
+    agentTestSearchResults: $("agentTestSearchResults"),
+    agentEditorForm: $("agentEditorForm"),
+    agentEditIdInput: $("agentEditIdInput"),
+    agentEditorHeading: $("agentEditorHeading"),
+    agentResetFormBtn: $("agentResetFormBtn"),
+    agentIconInput: $("agentIconInput"),
+    agentNameInput: $("agentNameInput"),
+    agentDescInput: $("agentDescInput"),
+    agentAutoSyncSelect: $("agentAutoSyncSelect"),
+    agentSystemPromptInput: $("agentSystemPromptInput"),
+    agentDocUrlsInput: $("agentDocUrlsInput"),
+    agentManualDocsInput: $("agentManualDocsInput"),
+    agentMcpModeSelect: $("agentMcpModeSelect"),
+    agentMcpStdioOption: $("agentMcpStdioOption"),
+    agentMcpCurrentHint: $("agentMcpCurrentHint"),
+    agentMcpHttpBox: $("agentMcpHttpBox"),
+    agentMcpUrlInput: $("agentMcpUrlInput"),
+    agentMcpHeadersInput: $("agentMcpHeadersInput"),
+    agentMcpStdioBox: $("agentMcpStdioBox"),
+    agentMcpCommandInput: $("agentMcpCommandInput"),
+    agentMcpArgsInput: $("agentMcpArgsInput"),
+    agentMcpEnvInput: $("agentMcpEnvInput"),
+    agentSaveBtn: $("agentSaveBtn"),
+    agentEditorStatus: $("agentEditorStatus"),
     welcomeContextSwitch: $("welcomeContextSwitch"),
     newProjectBranchTopBtn: $("newProjectBranchTopBtn"),
     newChatBtn: $("newChatBtn"),
@@ -955,6 +1027,7 @@
     emptySkeletonBanner: $("emptySkeletonBanner"),
     skeletonImportFolderBtn: $("skeletonImportFolderBtn"),
     skeletonExtraDirsBtn: $("skeletonExtraDirsBtn"),
+    dismissSkeletonBannerBtn: $("dismissSkeletonBannerBtn"),
     dockerOfflineBanner: $("dockerOfflineBanner"),
     dockerOfflineBannerText: $("dockerOfflineBannerText"),
     recheckDockerBannerBtn: $("recheckDockerBannerBtn"),
@@ -988,6 +1061,7 @@
     mobileOutlinePillText: $("mobileOutlinePillText"),
     mobileOutlineBookmarkDot: $("mobileOutlineBookmarkDot"),
     scrollBottomBtn: $("scrollBottomBtn"),
+    scrollMsgStartBtn: $("scrollMsgStartBtn"),
 
     composerSection: $("composerSection"),
     contextMeterBar: $("contextMeterBar"),
@@ -1124,6 +1198,15 @@
     settingsOrStatusBadge: $("settingsOrStatusBadge"),
     settingsOrSubHint: $("settingsOrSubHint"),
     openOrFromSettingsBtn: $("openOrFromSettingsBtn"),
+    settingsNativeAudioCard: $("settingsNativeAudioCard"),
+    nativeAudioStatusBadge: $("nativeAudioStatusBadge"),
+    nativeOpenaiKeyInput: $("nativeOpenaiKeyInput"),
+    nativeOpenaiMaskPill: $("nativeOpenaiMaskPill"),
+    nativeOpenaiVoiceSelect: $("nativeOpenaiVoiceSelect"),
+    testNativeOpenaiBtn: $("testNativeOpenaiBtn"),
+    clearNativeOpenaiKeyBtn: $("clearNativeOpenaiKeyBtn"),
+    saveNativeAudioConfigBtn: $("saveNativeAudioConfigBtn"),
+    nativeAudioStatusHint: $("nativeAudioStatusHint"),
     settingsChatGptBlock: $("settingsChatGptBlock"),
     settingsCgptStatusBadge: $("settingsCgptStatusBadge"),
     settingsCgptSubHint: $("settingsCgptSubHint"),
@@ -1141,6 +1224,25 @@
     saveGlobalProxyBtn: $("saveGlobalProxyBtn"),
     testGlobalProxyBtn: $("testGlobalProxyBtn"),
     globalProxyTestResult: $("globalProxyTestResult"),
+    globalProxySubscriptionBox: $("globalProxySubscriptionBox"),
+    xraySubSupervisorBar: $("xraySubSupervisorBar"),
+    xraySubSupervisorDot: $("xraySubSupervisorDot"),
+    xraySubSupervisorStatus: $("xraySubSupervisorStatus"),
+    xraySubSupervisorMeta: $("xraySubSupervisorMeta"),
+    pingAllXraySubNodesBtn: $("pingAllXraySubNodesBtn"),
+    syncAllXraySubsBtn: $("syncAllXraySubsBtn"),
+    xraySubTitleInput: $("xraySubTitleInput"),
+    xraySubUrlInput: $("xraySubUrlInput"),
+    addXraySubBtn: $("addXraySubBtn"),
+    xraySubsList: $("xraySubsList"),
+    xraySubPriorityList: $("xraySubPriorityList"),
+    xraySubNodesSummary: $("xraySubNodesSummary"),
+    xraySubNodesList: $("xraySubNodesList"),
+    xraySubAutoFailbackChk: $("xraySubAutoFailbackChk"),
+    xraySubCheckIntervalInput: $("xraySubCheckIntervalInput"),
+    xraySubSyncHoursInput: $("xraySubSyncHoursInput"),
+    xraySubAllDownRetryInput: $("xraySubAllDownRetryInput"),
+    saveXraySubPolicyBtn: $("saveXraySubPolicyBtn"),
     gdriveSettingsCard: $("gdriveSettingsCard"),
     gdriveSettingsStatusPill: $("gdriveSettingsStatusPill"),
     openGdriveModalBtn: $("openGdriveModalBtn"),
@@ -1291,7 +1393,16 @@
     orQuickToggleBtn: $("orQuickToggleBtn"),
     orTabsSwitch: $("orTabsSwitch"),
     orPaneConfig: $("orPaneConfig"),
+    orPaneCatalog: $("orPaneCatalog"),
     orPaneTelemetry: $("orPaneTelemetry"),
+    orCatalogSearchInput: $("orCatalogSearchInput"),
+    orCatalogSortSelect: $("orCatalogSortSelect"),
+    orCatalogRefreshBtn: $("orCatalogRefreshBtn"),
+    orCatalogFiltersBar: $("orCatalogFiltersBar"),
+    orCatalogCountBadge: $("orCatalogCountBadge"),
+    orCatalogTable: $("orCatalogTable"),
+    orCatalogBody: $("orCatalogBody"),
+    orCatalogEmpty: $("orCatalogEmpty"),
     orCurrentMaskPill: $("orCurrentMaskPill"),
     orApiKeyInput: $("orApiKeyInput"),
     orToggleKeyVisBtn: $("orToggleKeyVisBtn"),
@@ -1312,8 +1423,12 @@
     orRegenEligibleHint: $("orRegenEligibleHint"),
     orRebuildExistingAiTitlesBtn: $("orRebuildExistingAiTitlesBtn"),
     orRulesCounter: $("orRulesCounter"),
+    orRulesModeSwitch: $("orRulesModeSwitch"),
+    orRulesModeHint: $("orRulesModeHint"),
     orPresetsBar: $("orPresetsBar"),
     orRulesTextarea: $("orRulesTextarea"),
+    orAgentPresetsBar: $("orAgentPresetsBar"),
+    orAgentRulesTextarea: $("orAgentRulesTextarea"),
     orSaveBottomBtn: $("orSaveBottomBtn"),
     orSaveStatusHint: $("orSaveStatusHint"),
     orTechSummaryGrid: $("orTechSummaryGrid"),
@@ -1466,6 +1581,7 @@
     projEnvExportExampleBtn: $("projEnvExportExampleBtn"),
     projEnvTableWrap: $("projEnvTableWrap"),
     projEnvRowsList: $("projEnvRowsList"),
+    projEnvAddForm: $("projEnvAddForm"),
     projEnvNewKeyInput: $("projEnvNewKeyInput"),
     projEnvNewValInput: $("projEnvNewValInput"),
     projEnvNewCommentInput: $("projEnvNewCommentInput"),
@@ -1718,28 +1834,149 @@
       .replace(/"/g, "&quot;");
   }
 
+  const MAX_VISIBLE_TOASTS = 3;
+  const TOAST_MIN_RESUME_MS = 900;
+
   function showToast(text, duration = 2600, action = null) {
+    const container = els.toastContainer;
+    if (!container) return null;
+
+    const existingNodes =
+      typeof container.querySelectorAll === "function"
+        ? Array.from(container.querySelectorAll(".toast"))
+        : [];
+    const stack = existingNodes.length
+      ? existingNodes
+      : Array.from(container.children || []).filter(
+          (node) =>
+            node &&
+            ((node.classList &&
+              typeof node.classList.contains === "function" &&
+              node.classList.contains("toast")) ||
+              String(node.className || "").split(/\s+/).includes("toast"))
+        );
+    while (stack.length >= MAX_VISIBLE_TOASTS) {
+      const oldest = stack.shift();
+      if (!oldest) break;
+      if (typeof oldest._dismissToast === "function") {
+        oldest._dismissToast();
+      } else if (typeof oldest.remove === "function") {
+        oldest.remove();
+      } else if (typeof container.removeChild === "function") {
+        try {
+          container.removeChild(oldest);
+        } catch {}
+      }
+    }
+
     const t = document.createElement("div");
     t.className = action && action.label ? "toast has-action" : "toast";
     if (["done", "warn", "error"].includes(action?.tone)) t.classList.add("is-" + action.tone);
+
     const span = document.createElement("span");
     span.className = "toast-text";
     span.textContent = text;
     t.appendChild(span);
+
+    const initialDuration =
+      Number.isFinite(Number(duration)) && Number(duration) > 0 ? Number(duration) : 2600;
+    let remainingMs = initialDuration;
+    let startedAt = Date.now();
+    let timerId = null;
+    let dismissed = false;
+    let isHovered = false;
+    let isFocused = false;
+
+    const dismiss = () => {
+      if (dismissed) return;
+      dismissed = true;
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+      if (typeof t.remove === "function") {
+        t.remove();
+      } else if (typeof container.removeChild === "function") {
+        try {
+          container.removeChild(t);
+        } catch {}
+      }
+    };
+    t._dismissToast = dismiss;
+
+    const scheduleDismiss = (ms) => {
+      if (dismissed) return;
+      if (timerId !== null) clearTimeout(timerId);
+      startedAt = Date.now();
+      timerId = setTimeout(dismiss, Math.max(0, ms));
+    };
+
+    const pauseDismiss = () => {
+      if (dismissed || timerId === null) return;
+      clearTimeout(timerId);
+      timerId = null;
+      const elapsed = Math.max(0, Date.now() - startedAt);
+      remainingMs = Math.max(0, remainingMs - elapsed);
+    };
+
+    const resumeDismiss = () => {
+      if (dismissed || isHovered || isFocused || timerId !== null) return;
+      remainingMs = Math.max(TOAST_MIN_RESUME_MS, remainingMs);
+      scheduleDismiss(remainingMs);
+    };
+
     if (action && action.label && typeof action.onClick === "function") {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "toast-action-btn";
       btn.textContent = action.label;
       btn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        t.remove();
+        if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+        dismiss();
         action.onClick();
       });
       t.appendChild(btn);
     }
-    els.toastContainer.appendChild(t);
-    setTimeout(() => t.remove(), duration);
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "toast-close-btn";
+    if (typeof closeBtn.setAttribute === "function") {
+      closeBtn.setAttribute("aria-label", "Закрыть уведомление");
+    }
+    closeBtn.title = "Закрыть";
+    closeBtn.textContent = "×";
+    closeBtn.addEventListener("click", (e) => {
+      if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+      dismiss();
+    });
+    t.appendChild(closeBtn);
+
+    if (typeof t.addEventListener === "function") {
+      t.addEventListener("mouseenter", () => {
+        isHovered = true;
+        pauseDismiss();
+      });
+      t.addEventListener("mouseleave", () => {
+        isHovered = false;
+        resumeDismiss();
+      });
+      t.addEventListener("focusin", () => {
+        isFocused = true;
+        pauseDismiss();
+      });
+      t.addEventListener("focusout", (e) => {
+        if (e && e.relatedTarget && typeof t.contains === "function" && t.contains(e.relatedTarget)) {
+          return;
+        }
+        isFocused = false;
+        resumeDismiss();
+      });
+    }
+
+    container.appendChild(t);
+    scheduleDismiss(remainingMs);
+    return t;
   }
 
   function isMobileViewport() {
@@ -2240,6 +2477,159 @@
     return copyCodeBtn.dataset?.code ? decodeURIComponent(copyCodeBtn.dataset.code) : "";
   }
 
+  const PROTECTED_MEDIA_EXACT_NAMES = new Set([
+    ".secret_key",
+    ".credentials.json",
+    "credentials.json",
+    "auth.json",
+    "mcp_config.json",
+    "mcp_config.docker.json",
+    "mcp_hub_runtime.json",
+  ]);
+
+  const PROTECTED_MEDIA_SUFFIXES = new Set([
+    ".db",
+    ".sqlite",
+    ".sqlite3",
+    ".db-wal",
+    ".db-shm",
+    ".pem",
+    ".key",
+    ".pfx",
+    ".p12",
+    ".kdbx",
+  ]);
+
+  const PROTECTED_MEDIA_ENV_TEMPLATE_RE = /\.(?:example|sample|template)$/i;
+  const PROTECTED_ENV_BLOCKED_DIRS = new Set([
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    "target",
+    "dist",
+  ]);
+
+  function classifyProtectedMediaLink(cleanPath, activeProjName = "") {
+    if (!cleanPath || typeof cleanPath !== "string") return null;
+    let norm = cleanPath.trim().split(/[?#]/, 1)[0];
+    if (!norm) return null;
+    norm = norm.replace(/^file:\/\//i, "").replace(/\\/g, "/");
+    if (/^\/+[a-zA-Z]:\//.test(norm)) {
+      norm = norm.replace(/^\/+/, "");
+    }
+    const parts = norm.split("/").filter(Boolean);
+    if (parts.length === 0) return null;
+    const rawBasename = parts[parts.length - 1];
+    const basename = rawBasename.toLowerCase();
+    const hasGitSegment = parts.some((seg) => seg.toLowerCase() === ".git");
+    if (hasGitSegment) {
+      return { kind: "blocked", basename };
+    }
+
+    const isLiveEnv =
+      basename === ".env" ||
+      (basename.startsWith(".env.") &&
+        basename.length > 5 &&
+        !PROTECTED_MEDIA_ENV_TEMPLATE_RE.test(basename));
+    if (isLiveEnv) {
+      let relParts = null;
+      if (parts[0].toLowerCase() === "workspace" && parts.length >= 2) {
+        relParts = parts.slice(1);
+      } else {
+        const targetProjLow = String(activeProjName || "").trim().toLowerCase();
+        if (targetProjLow) {
+          for (let i = parts.length - 2; i >= 0; i--) {
+            if (parts[i].toLowerCase() === targetProjLow) {
+              relParts = parts.slice(i + 1);
+              break;
+            }
+          }
+        }
+        if (!relParts) {
+          for (let i = parts.length - 3; i >= 0; i--) {
+            const segLow = parts[i].toLowerCase();
+            if (segLow === "shared_projects" || segLow === "projects") {
+              relParts = parts.slice(i + 2);
+              break;
+            }
+          }
+        }
+      }
+      let relEnvPath = rawBasename || ".env";
+      if (
+        Array.isArray(relParts) &&
+        relParts.length >= 1 &&
+        relParts.length <= 3 &&
+        relParts.every(
+          (seg, idx) =>
+            seg !== "." &&
+            seg !== ".." &&
+            (idx === relParts.length - 1 || !PROTECTED_ENV_BLOCKED_DIRS.has(seg.toLowerCase()))
+        )
+      ) {
+        relEnvPath = relParts.join("/");
+      }
+      return { kind: "env", basename, relEnvPath };
+    }
+
+    const dotIdx = basename.lastIndexOf(".");
+    const suffixLow = dotIdx > 0 ? basename.slice(dotIdx) : "";
+    if (
+      PROTECTED_MEDIA_EXACT_NAMES.has(basename) ||
+      (suffixLow && PROTECTED_MEDIA_SUFFIXES.has(suffixLow)) ||
+      basename.includes("oauth-token") ||
+      basename.includes("hub_tunnel") ||
+      basename.includes("id_rsa") ||
+      basename.includes("id_ed25519")
+    ) {
+      return { kind: "blocked", basename };
+    }
+    return null;
+  }
+
+  function handleProtectedHubFileLinkClick(e) {
+    const fileLink =
+      e && e.target && typeof e.target.closest === "function"
+        ? e.target.closest("a.hub-file-link[data-hub-local-path]")
+        : null;
+    if (!fileLink) return false;
+    const localPath = String(
+      (fileLink.dataset && fileLink.dataset.hubLocalPath) ||
+        (typeof fileLink.getAttribute === "function"
+          ? fileLink.getAttribute("data-hub-local-path")
+          : "") ||
+        ""
+    ).trim();
+    if (!localPath) return false;
+    const activeProj =
+      state.activeChat && state.activeChat.kind === "project" && state.activeChat.project_name
+        ? String(state.activeChat.project_name).trim()
+        : String(getActiveProjectContextName() || "").trim();
+    const classified = classifyProtectedMediaLink(localPath, activeProj);
+    if (!classified) return false;
+
+    if (typeof e.preventDefault === "function") e.preventDefault();
+    if (typeof e.stopPropagation === "function") e.stopPropagation();
+
+    if (classified.kind === "env") {
+      if (activeProj && canUserViewProjectEnv(activeProj)) {
+        openProjectMemoryModal(activeProj, "env", classified.relEnvPath || ".env");
+      } else {
+        showToast("Файл .env защищён от прямого скачивания по ссылке");
+      }
+      return true;
+    }
+    if (classified.kind === "blocked") {
+      showToast(
+        "Секретный или системный файл защищён от прямого скачивания. Используйте вкладку «🔐 .env и секреты» или попросите ИИ вывести нужные данные в чат."
+      );
+      return true;
+    }
+    return false;
+  }
+
   function setupMarkdown() {
     if (!window.marked) return;
     const renderer = new window.marked.Renderer();
@@ -2398,7 +2788,7 @@
       const srcUrl = buildHubMediaUrl(localRef.cleanPath);
       const titleAttr = ` title="${escapeHtml(rawTitle || localRef.basename)}"`;
       const anchorSuffix = localRef.fragment ? escapeHtml(localRef.fragment) : "";
-      return `<a href="${escapeHtml(srcUrl)}${anchorSuffix}" target="_blank" rel="noopener" class="hub-file-link"${titleAttr}>${innerHtml}</a>`;
+      return `<a href="${escapeHtml(srcUrl)}${anchorSuffix}" target="_blank" rel="noopener" class="hub-file-link" data-hub-local-path="${escapeHtml(localRef.cleanPath)}"${titleAttr}>${innerHtml}</a>`;
     };
 
     renderer.html = function (htmlObjOrStr) {
@@ -2971,6 +3361,7 @@
     syncAdvisorSettingsUI();
     populateLiveVoiceModelSelect();
     syncLiveVoiceControlsUI();
+    void loadLiveVoiceCapabilities({ silent: true });
     renderWorkspaceTabs();
     applyTabUI();
     syncMobileHeaderToolsSlot();
@@ -3082,6 +3473,7 @@
       })();
 
       const projectsTask = loadProjects().catch(() => {});
+      const agentsTask = loadHubAgents({ silent: true }).catch(() => {});
       const sidebarTask = refreshSidebarLists().catch(() => {});
       const quickDockTask = refreshQuickRecentDock().catch(() => {});
       const chatTask = targetChatId
@@ -3092,7 +3484,7 @@
         : Promise.resolve();
 
       await sysTask;
-      await Promise.all([projectsTask, sidebarTask, quickDockTask, chatTask]);
+      await Promise.all([projectsTask, agentsTask, sidebarTask, quickDockTask, chatTask]);
       await openNotificationQuery().catch(() => {});
       if (pendingNotificationTarget) {
         const target = pendingNotificationTarget;
@@ -3120,17 +3512,107 @@
     }
   }
 
-  const MODEL_VENDOR_ORDER = ["gemini", "claude", "claude_code", "gpt", "other"];
+  const MODEL_VENDOR_ORDER = ["gemini", "claude", "claude_code", "gpt", "openrouter", "other"];
   const MODEL_VENDOR_META = {
     gemini: { key: "gemini", title: "Gemini", sub: "Google", dotClass: "mp-dot-gemini" },
     claude: { key: "claude", title: "Claude", sub: "Anthropic", dotClass: "mp-dot-claude" },
     claude_code: { key: "claude_code", title: "Claude Code", sub: "Подписка", dotClass: "mp-dot-claude-code" },
     gpt: { key: "gpt", title: "ChatGPT", sub: "OpenAI", dotClass: "mp-dot-gpt" },
+    openrouter: { key: "openrouter", title: "OpenRouter", sub: "API · Агент", dotClass: "mp-dot-openrouter" },
     other: { key: "other", title: "Другие", sub: "", dotClass: "mp-dot-other" },
   };
 
+  function isOpenRouterModelId(modelId) {
+    return String(modelId || "").trim().toLowerCase().startsWith("openrouter:");
+  }
+
+  function parseOpenRouterModelId(modelId) {
+    let raw = String(modelId || "").trim();
+    if (raw.toLowerCase().startsWith("openrouter:")) {
+      raw = raw.slice(11).trim();
+    }
+    let effort = "auto";
+    const atIdx = raw.lastIndexOf("@");
+    if (atIdx > 0) {
+      const candEff = raw.slice(atIdx + 1).trim().toLowerCase();
+      if (candEff === "auto" || candEff === "low" || candEff === "medium" || candEff === "high") {
+        effort = candEff;
+        raw = raw.slice(0, atIdx).trim();
+      }
+    }
+    return { slug: raw, effort };
+  }
+
+  function buildOpenRouterModelId(slug, effort = "auto") {
+    const parsed = parseOpenRouterModelId(slug);
+    const cleanSlug = parsed.slug;
+    if (!cleanSlug) return "";
+    const eff = String(effort || "auto").trim().toLowerCase();
+    if (eff === "low" || eff === "medium" || eff === "high") {
+      return `openrouter:${cleanSlug}@${eff}`;
+    }
+    return `openrouter:${cleanSlug}`;
+  }
+
+  function isOpenRouterBridgeActiveInState() {
+    const orSt = state && state.openrouter;
+    const sum = orSt && orSt.summary;
+    const cfg = orSt && orSt.config;
+    if (sum && sum.has_key && sum.is_enabled) return true;
+    if (cfg && cfg.has_key && cfg.is_enabled) return true;
+    if (Array.isArray(state.models) && state.models.some((m) => isOpenRouterModelId(m && m.id))) {
+      return true;
+    }
+    return false;
+  }
+
+  function findOpenRouterModelMeta(modelIdOrSlug) {
+    const { slug } = parseOpenRouterModelId(modelIdOrSlug);
+    const slugLow = slug.toLowerCase();
+    if (!slugLow) return null;
+    if (Array.isArray(state.models)) {
+      for (const m of state.models) {
+        if (!m || !isOpenRouterModelId(m.id)) continue;
+        const mParsed = parseOpenRouterModelId(m.id);
+        if (mParsed.slug.toLowerCase() === slugLow) return m;
+      }
+    }
+    const byId = state.openrouter && state.openrouter.catalogById;
+    if (byId && byId[slugLow]) return byId[slugLow];
+    return null;
+  }
+
+  function formatOpenRouterPriceNumber(val) {
+    const num = Number(val);
+    if (!Number.isFinite(num) || num <= 0) return "$0";
+    if (num >= 10) return `$${num.toFixed(2).replace(/\.00$/, "").replace(/(\.\d)0$/, "$1")}`;
+    if (num >= 0.1) return `$${num.toFixed(2).replace(/0$/, "").replace(/\.$/, "")}`;
+    return `$${num.toFixed(3).replace(/0+$/, "").replace(/\.$/, "")}`;
+  }
+
+  function formatOpenRouterShortPriceBadge(meta) {
+    if (!meta) return "";
+    if (meta.is_free) return "FREE";
+    if (meta.is_dynamic_pricing) return "Авто";
+    const pIn = Number(meta.prompt_price_per_m || 0);
+    const pOut = Number(meta.completion_price_per_m || 0);
+    if (pIn <= 0 && pOut <= 0) return "";
+    return `${formatOpenRouterPriceNumber(pIn)} / ${formatOpenRouterPriceNumber(pOut)}`;
+  }
+
+  function formatOpenRouterContextShort(ctxLen) {
+    const n = Number(ctxLen || 0);
+    if (!Number.isFinite(n) || n <= 0) return "—";
+    if (n >= 1000000) {
+      const m = (n / 1000000).toFixed(1).replace(/\.0$/, "");
+      return `${m}M`;
+    }
+    return `${Math.round(n / 1000)}K`;
+  }
+
   function classifyModelVendor(m) {
     const idRaw = String((m && m.id) || "").toLowerCase();
+    if (idRaw.startsWith("openrouter:")) return "openrouter";
     if (idRaw.startsWith("codex:")) return "gpt";
     if (idRaw.startsWith("claude-code:")) return "claude_code";
     const hay = `${idRaw} ${(m && m.label) || ""} ${(m && m.family) || ""}`.toLowerCase();
@@ -3145,6 +3627,42 @@
     if (!raw) return "Неизвестная модель";
     if (raw.includes(" ") || raw.includes("(")) return raw;
     let explicitEffort = "";
+    if (raw.toLowerCase().startsWith("openrouter:")) {
+      const { slug, effort } = parseOpenRouterModelId(raw);
+      const meta = findOpenRouterModelMeta(slug);
+      let baseLabel = "";
+      if (meta && (meta.label || meta.name)) {
+        baseLabel = String(meta.label || meta.name).trim();
+        const colonIdx = baseLabel.indexOf(": ");
+        if (colonIdx > 0 && colonIdx <= 24 && baseLabel.slice(colonIdx + 2).trim()) {
+          baseLabel = baseLabel.slice(colonIdx + 2).trim();
+        }
+      } else {
+        const tail = slug.includes("/") ? slug.split("/").slice(1).join("/") : slug;
+        const [cleanTail, variant] = tail.split(":");
+        baseLabel = cleanTail
+          .split(/[-_]+/)
+          .filter(Boolean)
+          .map((w) => {
+            const lw = w.toLowerCase();
+            if (lw === "gpt") return "GPT";
+            if (lw === "r1") return "R1";
+            if (lw === "v3") return "V3";
+            if (lw === "deepseek") return "DeepSeek";
+            if (lw.startsWith("qwen")) return `Qwen${w.slice(4)}`;
+            if (lw === "grok") return "Grok";
+            if (/^\d+(\.\d+)?$/.test(w)) return w;
+            return w.charAt(0).toUpperCase() + w.slice(1);
+          })
+          .join(" ");
+        if (variant) baseLabel = `${baseLabel} (${variant})`;
+      }
+      const effSuffix =
+        effort && effort !== "auto"
+          ? ` (${effort.charAt(0).toUpperCase()}${effort.slice(1)})`
+          : "";
+      return `${baseLabel || slug}${effSuffix}`;
+    }
     if (raw.toLowerCase().startsWith("claude-code:")) {
       let slug = raw.slice(12);
       let eff = "";
@@ -3301,7 +3819,7 @@
       label,
       vendor,
       baseName,
-      seriesKey: baseLower,
+      seriesKey: vendor === "openrouter" ? idLower : baseLower,
       seriesPriority,
       versionScore,
       isCarbon,
@@ -3310,15 +3828,50 @@
       tierRank,
       origIndex: index,
       advisor: m && typeof m.advisor === "object" && m.advisor ? m.advisor : null,
+      prompt_price_per_m: m && m.prompt_price_per_m != null ? Number(m.prompt_price_per_m) : null,
+      completion_price_per_m: m && m.completion_price_per_m != null ? Number(m.completion_price_per_m) : null,
+      is_free: Boolean(m && m.is_free),
+      is_dynamic_pricing: Boolean(m && m.is_dynamic_pricing),
+      supports_reasoning: m && m.supports_reasoning !== undefined ? Boolean(m.supports_reasoning) : undefined,
+      supports_tools: m && m.supports_tools !== undefined ? Boolean(m.supports_tools) : undefined,
+      is_moderated: m && m.is_moderated !== undefined ? Boolean(m.is_moderated) : undefined,
+      context_window: m && (m.context_window || m.context_length) ? Number(m.context_window || m.context_length) : 0,
+      isTemporaryCatalog: Boolean(m && m.isTemporaryCatalog),
     };
   }
 
-  function buildGroupedModels(modelsList) {
-    const raw = Array.isArray(modelsList) && modelsList.length > 0
-      ? modelsList
+  function buildGroupedModels(modelsList, activeModelId = "") {
+    const rawBase = Array.isArray(modelsList) && modelsList.length > 0
+      ? modelsList.slice()
       : [{ id: "gemini-4-carbon-high", label: "Gemini 4 Carbon (High)", family: "gemini" }];
 
-    const parsed = raw.map((m, i) => parseModelEntry(m, i));
+    // If an active openrouter:* model is NOT in pinned state.models, append it dynamically as a temporary row
+    if (isOpenRouterModelId(activeModelId)) {
+      const { slug } = parseOpenRouterModelId(activeModelId);
+      const slugLow = slug.toLowerCase();
+      const existsPinned = rawBase.some(
+        (m) => m && isOpenRouterModelId(m.id) && parseOpenRouterModelId(m.id).slug.toLowerCase() === slugLow
+      );
+      if (!existsPinned && slug) {
+        const meta = findOpenRouterModelMeta(slug) || {};
+        rawBase.push({
+          id: buildOpenRouterModelId(slug, "auto"),
+          label: humanizeModelId(buildOpenRouterModelId(slug, "auto")),
+          family: "openrouter",
+          prompt_price_per_m: meta.prompt_price_per_m,
+          completion_price_per_m: meta.completion_price_per_m,
+          is_free: Boolean(meta.is_free || slugLow.endsWith(":free")),
+          is_dynamic_pricing: Boolean(meta.is_dynamic_pricing),
+          supports_reasoning: meta.supports_reasoning,
+          supports_tools: meta.supports_tools,
+          is_moderated: meta.is_moderated,
+          context_window: meta.context_window || meta.context_length || 128000,
+          isTemporaryCatalog: true,
+        });
+      }
+    }
+
+    const parsed = rawBase.map((m, i) => parseModelEntry(m, i));
     const seriesFirstSeen = new Map();
     for (const item of parsed) {
       if (!seriesFirstSeen.has(item.seriesKey)) {
@@ -3329,17 +3882,26 @@
     const groups = [];
     for (const vKey of MODEL_VENDOR_ORDER) {
       const items = parsed.filter((p) => p.vendor === vKey);
-      if (items.length === 0) continue;
-      items.sort((a, b) => {
-        if (a.seriesPriority !== b.seriesPriority) return a.seriesPriority - b.seriesPriority;
-        if (b.versionScore !== a.versionScore) return b.versionScore - a.versionScore;
-        if (b.isCarbon !== a.isCarbon) return b.isCarbon - a.isCarbon;
-        const sa = seriesFirstSeen.get(a.seriesKey) ?? 0;
-        const sb = seriesFirstSeen.get(b.seriesKey) ?? 0;
-        if (sa !== sb) return sa - sb;
-        if (a.tierRank !== b.tierRank) return a.tierRank - b.tierRank;
-        return a.origIndex - b.origIndex;
-      });
+      if (items.length === 0) {
+        if (vKey === "openrouter" && isOpenRouterBridgeActiveInState()) {
+          groups.push({ meta: MODEL_VENDOR_META.openrouter, items: [] });
+        }
+        continue;
+      }
+      if (vKey === "openrouter") {
+        items.sort((a, b) => a.origIndex - b.origIndex);
+      } else {
+        items.sort((a, b) => {
+          if (a.seriesPriority !== b.seriesPriority) return a.seriesPriority - b.seriesPriority;
+          if (b.versionScore !== a.versionScore) return b.versionScore - a.versionScore;
+          if (b.isCarbon !== a.isCarbon) return b.isCarbon - a.isCarbon;
+          const sa = seriesFirstSeen.get(a.seriesKey) ?? 0;
+          const sb = seriesFirstSeen.get(b.seriesKey) ?? 0;
+          if (sa !== sb) return sa - sb;
+          if (a.tierRank !== b.tierRank) return a.tierRank - b.tierRank;
+          return a.origIndex - b.origIndex;
+        });
+      }
       groups.push({
         meta: MODEL_VENDOR_META[vKey],
         items,
@@ -3348,7 +3910,27 @@
     return groups;
   }
 
+  function ensureModelSelectHasOption(modelId) {
+    if (!els.modelSelect || !modelId) return;
+    const opts = els.modelSelect.options ? [...els.modelSelect.options] : [];
+    if (opts.some((o) => o.value === modelId)) return;
+    if (typeof document !== "undefined" && typeof document.createElement === "function") {
+      const opt = document.createElement("option");
+      opt.value = modelId;
+      opt.textContent = humanizeModelId(modelId);
+      els.modelSelect.appendChild(opt);
+    }
+  }
+
   function pickValidModelOptionId(preferredId) {
+    if (preferredId && isOpenRouterModelId(preferredId)) {
+      const { slug } = parseOpenRouterModelId(preferredId);
+      if (slug && slug.includes("/") && !slug.toLowerCase().endsWith(":batch")) {
+        if (isOpenRouterBridgeActiveInState()) {
+          return preferredId;
+        }
+      }
+    }
     const modelIds =
       Array.isArray(state.models) && state.models.length > 0
         ? state.models.map((m) => String((m && m.id) || "")).filter(Boolean)
@@ -3435,12 +4017,16 @@
 
   function resolveModelProviderKind(modelId) {
     const m = String(modelId || "").trim().toLowerCase();
+    if (m.startsWith("openrouter:")) return "openrouter";
     if (m.startsWith("claude-code:")) return "claude";
     if (m.startsWith("codex:")) return "codex";
     return "agy";
   }
 
   function getEnabledProviderAccounts(provider) {
+    if (provider === "openrouter") {
+      return [];
+    }
     if (provider === "claude") {
       const list = (state.claude && Array.isArray(state.claude.accounts)) ? state.claude.accounts : [];
       return list.filter((a) => a && a.is_enabled !== false);
@@ -3658,20 +4244,183 @@
     syncModelPickerUI({ forceMenu: true });
   }
 
+  function resolveOpenRouterGroupSubText() {
+    const sum = state.openrouter && state.openrouter.summary;
+    if (sum && sum.has_key) {
+      if (sum.limit != null && Number(sum.limit) > 0 && sum.limit_remaining != null) {
+        return `API · ${formatUsdSmart(sum.limit_remaining)}`;
+      }
+      if (sum.credits_remaining != null) {
+        return `API · ${formatUsdSmart(sum.credits_remaining)}`;
+      }
+      if (sum.is_free_tier) {
+        return "API · Free";
+      }
+    }
+    return "API · Агент";
+  }
+
+  function renderOpenRouterPickerGroupHtml(items, selectedId, contextKind = "chat") {
+    const checkSvg = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
+    const activeIsOr = isOpenRouterModelId(selectedId);
+    const activeParsed = activeIsOr ? parseOpenRouterModelId(selectedId) : { slug: "", effort: "" };
+    const activeSlugLow = activeParsed.slug.toLowerCase();
+    const activeMeta = activeIsOr ? findOpenRouterModelMeta(activeParsed.slug) : null;
+    const activeSupportsReasoning =
+      !activeIsOr || !activeMeta || activeMeta.supports_reasoning !== false;
+    const curEffort = activeIsOr
+      ? activeSupportsReasoning
+        ? activeParsed.effort || "auto"
+        : "auto"
+      : (state.openrouter && state.openrouter.preferredEffort) || "auto";
+
+    const effortSpecs = [
+      { key: "auto", label: "Авто" },
+      { key: "low", label: "Low" },
+      { key: "medium", label: "Med" },
+      { key: "high", label: "High" },
+    ];
+    const effortBtnsHtml = effortSpecs
+      .map((ef) => {
+        const isDis = ef.key !== "auto" && !activeSupportsReasoning;
+        const isAct = curEffort === ef.key;
+        const tip = isDis
+          ? "Модель без блока рассуждений"
+          : `Усилие рассуждений: ${ef.label}`;
+        return `<button type="button" class="mp-or-effort-btn${isAct ? " is-active" : ""}" data-or-effort="${ef.key}" data-or-effort-ctx="${escapeHtml(contextKind)}"${isDis ? " disabled" : ""} title="${escapeHtml(tip)}">${escapeHtml(ef.label)}</button>`;
+      })
+      .join("");
+
+    const effortBarHtml = `
+      <div class="mp-or-effort-bar" data-or-effort-ctx="${escapeHtml(contextKind)}">
+        <span class="mp-or-effort-label">Усилие мысли:</span>
+        <div class="mp-or-effort-pills" role="group" aria-label="Усилие мысли OpenRouter">${effortBtnsHtml}</div>
+      </div>
+    `;
+
+    const attrName = contextKind === "handoff" ? "data-handoff-model-id" : "data-model-id";
+    const rowsHtml = [];
+    for (const item of items) {
+      const itemParsed = parseOpenRouterModelId(item.id);
+      const itemSlugLow = itemParsed.slug.toLowerCase();
+      const isSel = activeIsOr && itemSlugLow === activeSlugLow;
+      const targetEffort =
+        item.supports_reasoning === false
+          ? "auto"
+          : curEffort || "auto";
+      const clickId = buildOpenRouterModelId(itemParsed.slug, targetEffort);
+      const priceText = formatOpenRouterShortPriceBadge(item);
+      const priceHtml = priceText
+        ? `<span class="mp-or-price-badge${item.is_free ? " is-free" : ""}" title="Цена за 1M токенов (вход / выход)">${escapeHtml(priceText)}</span>`
+        : "";
+      const tempTag = item.isTemporaryCatalog
+        ? ` <span class="mp-tier mp-tier-auto" title="Выбрана из каталога (не в избранном)">каталог</span>`
+        : "";
+      rowsHtml.push(`
+        <button type="button" class="mp-option${isSel ? " is-selected" : ""}" role="option" aria-selected="${isSel ? "true" : "false"}" ${attrName}="${escapeHtml(clickId)}" title="${escapeHtml(itemParsed.slug)}">
+          <span class="mp-opt-name">${escapeHtml(item.baseName || item.label)}${tempTag}</span>
+          <span class="mp-opt-right">
+            ${priceHtml}
+            <span class="mp-check">${isSel ? checkSvg : ""}</span>
+          </span>
+        </button>
+      `);
+    }
+
+    const subText = resolveOpenRouterGroupSubText();
+    return `
+      <div class="mp-group mp-group-openrouter">
+        <div class="mp-group-header">
+          <span class="mp-group-title">
+            <span class="mp-vendor-dot mp-dot-openrouter"></span>
+            <span>OpenRouter</span>
+          </span>
+          ${subText ? `<span class="mp-group-sub">${escapeHtml(subText)}</span>` : ""}
+        </div>
+        ${effortBarHtml}
+        ${rowsHtml.join("")}
+        <button type="button" class="mp-or-catalog-btn" data-open-or-catalog="${escapeHtml(contextKind)}">🔍 Все модели и цены OpenRouter…</button>
+      </div>
+    `;
+  }
+
+  function applyOpenRouterEffortChoice(effortKey, contextKind = "chat") {
+    const cleanEff =
+      effortKey === "low" || effortKey === "medium" || effortKey === "high"
+        ? effortKey
+        : "auto";
+    if (state.openrouter) {
+      state.openrouter.preferredEffort = cleanEff;
+    }
+    if (contextKind === "handoff") {
+      const curId = String((state.sendToCode && state.sendToCode.selectedModel) || "");
+      if (isOpenRouterModelId(curId)) {
+        const { slug } = parseOpenRouterModelId(curId);
+        const meta = findOpenRouterModelMeta(slug);
+        if (meta && meta.supports_reasoning === false && cleanEff !== "auto") {
+          return;
+        }
+        state.sendToCode.selectedModel = buildOpenRouterModelId(slug, cleanEff);
+        state.sendToCode.userPickedModel = true;
+        state.sendToCode.autoPickedByAdvisor = false;
+      }
+      syncHandoffModelPickerUI({ forceMenu: true });
+      return;
+    }
+    const curId = String((els.modelSelect && els.modelSelect.value) || "");
+    if (isOpenRouterModelId(curId)) {
+      const { slug } = parseOpenRouterModelId(curId);
+      const meta = findOpenRouterModelMeta(slug);
+      if (meta && meta.supports_reasoning === false && cleanEff !== "auto") {
+        return;
+      }
+      const nextId = buildOpenRouterModelId(slug, cleanEff);
+      const changed = nextId !== curId;
+      ensureModelSelectHasOption(nextId);
+      if (els.modelSelect) {
+        els.modelSelect.value = nextId;
+      }
+      syncModelPickerUI({ forceMenu: true });
+      if (changed && els.modelSelect) {
+        els.modelSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    } else {
+      syncModelPickerUI({ forceMenu: true });
+    }
+  }
+
   function syncModelPickerUI(opts = {}) {
     if (!els.modelSelect) return;
-    const groups = buildGroupedModels(state.models);
     const selectedId = els.modelSelect.value || "gemini-4-carbon-high";
+    if (isOpenRouterModelId(selectedId)) {
+      ensureModelSelectHasOption(selectedId);
+      els.modelSelect.value = selectedId;
+    }
+    const groups = buildGroupedModels(state.models, selectedId);
 
     let activeEntry = null;
-    for (const g of groups) {
-      for (const item of g.items) {
-        if (item.id === selectedId) {
-          activeEntry = item;
-          break;
+    if (isOpenRouterModelId(selectedId)) {
+      const { slug } = parseOpenRouterModelId(selectedId);
+      const meta = findOpenRouterModelMeta(slug) || {};
+      activeEntry = parseModelEntry(
+        {
+          ...meta,
+          id: selectedId,
+          label: humanizeModelId(selectedId),
+          family: "openrouter",
+        },
+        0
+      );
+    } else {
+      for (const g of groups) {
+        for (const item of g.items) {
+          if (item.id === selectedId) {
+            activeEntry = item;
+            break;
+          }
         }
+        if (activeEntry) break;
       }
-      if (activeEntry) break;
     }
     if (!activeEntry && groups[0] && groups[0].items[0]) {
       activeEntry = groups[0].items[0];
@@ -3719,6 +4468,10 @@
       if (tabAccHtml) htmlParts.push(tabAccHtml);
     }
     for (const g of groups) {
+      if (g.meta.key === "openrouter") {
+        htmlParts.push(renderOpenRouterPickerGroupHtml(g.items, selectedId, "chat"));
+        continue;
+      }
       const rowsHtml = [];
       let prevSeries = null;
       for (const item of g.items) {
@@ -3843,6 +4596,13 @@
 
   function selectModelFromPicker(modelId) {
     if (!els.modelSelect || !modelId) return;
+    if (isOpenRouterModelId(modelId)) {
+      ensureModelSelectHasOption(modelId);
+      const parsed = parseOpenRouterModelId(modelId);
+      if (state.openrouter && parsed.effort) {
+        state.openrouter.preferredEffort = parsed.effort;
+      }
+    }
     const changed = els.modelSelect.value !== modelId;
     if ([...els.modelSelect.options].some((o) => o.value === modelId)) {
       els.modelSelect.value = modelId;
@@ -3857,8 +4617,9 @@
   function populateModelsDropdown() {
     const currentVal = els.modelSelect.value || "gemini-4-carbon-high";
     els.modelSelect.innerHTML = "";
-    const groups = buildGroupedModels(state.models);
+    const groups = buildGroupedModels(state.models, currentVal);
     for (const g of groups) {
+      if (!g.items || g.items.length === 0) continue;
       const optGroup = document.createElement("optgroup");
       optGroup.label = g.meta.sub ? `${g.meta.title} · ${g.meta.sub}` : g.meta.title;
       for (const item of g.items) {
@@ -3869,7 +4630,11 @@
       }
       els.modelSelect.appendChild(optGroup);
     }
-    els.modelSelect.value = pickValidModelOptionId(currentVal);
+    const validId = pickValidModelOptionId(currentVal);
+    if (isOpenRouterModelId(validId)) {
+      ensureModelSelectHasOption(validId);
+    }
+    els.modelSelect.value = validId;
     syncModelPickerUI();
     populateLiveVoiceModelSelect();
   }
@@ -4276,6 +5041,32 @@
     return Boolean(pObj && pObj.is_self_hub === true);
   }
 
+  function canUserViewProjectEnv(projName) {
+    if (!state.currentUser) return false;
+    const cleanProj = String(projName || "").trim();
+    if (!cleanProj) return false;
+    if (isAdminUser()) return true;
+    if (isSelfHubProject(cleanProj)) return false;
+    return true;
+  }
+
+  function canUserEditProjectEnv(projName) {
+    if (!canUserViewProjectEnv(projName)) return false;
+    if (isAdminUser()) return true;
+    if (String(state.currentUser.max_access_mode || "read_only") === "read_only") {
+      return false;
+    }
+    const cleanProjLow = String(projName || "").trim().toLowerCase();
+    if (
+      state.projectEnv.data &&
+      state.projectEnv.data.can_edit === false &&
+      String(state.projectEnv.activeProject || "").trim().toLowerCase() === cleanProjLow
+    ) {
+      return false;
+    }
+    return true;
+  }
+
   function syncProjectGuardrailsToggleUI(projName, memObj = null) {
     const cleanProj = String(projName || state.projectMemory.activeProject || "").trim();
     const pLow = cleanProj.toLowerCase();
@@ -4325,10 +5116,10 @@
     }
   }
 
-  function switchProjectMemoryTab(tabId) {
+  function switchProjectMemoryTab(tabId, opts = {}) {
     const activeProj = state.projectMemory.activeProject;
     const canSettings = isAdminUser() || (Boolean(activeProj) && canUserMutateProjectGit(activeProj));
-    const canEnv = isAdminUser();
+    const canEnv = Boolean(activeProj) && canUserViewProjectEnv(activeProj);
     const valid =
       tabId === "env" && canEnv
         ? "env"
@@ -4370,7 +5161,7 @@
         valid === "settings" || valid === "env"
       );
     }
-    if (valid === "env" && activeProj && canEnv) {
+    if (valid === "env" && activeProj && canEnv && !(opts && opts.skipEnvAutoLoad)) {
       const loadedProj = String(state.projectEnv.activeProject || "").toLowerCase();
       if (!state.projectEnv.data || loadedProj !== activeProj.toLowerCase()) {
         loadProjectEnvForModal(activeProj, state.projectEnv.activeFile || ".env").catch(() => {});
@@ -4426,6 +5217,15 @@
       els.projectMemoryModal.classList.add("hidden");
     }
     return true;
+  }
+
+  function formatPulseSummaryText(rawSummary) {
+    const text = String(rawSummary || "");
+    if (!text) return "";
+    return text.replace(
+      /\[([^\]]+)\]\((?:file:\/\/|\/workspace\/)[^)\r\n]*\)/gi,
+      "$1"
+    );
   }
 
   function renderProjectMemoryModal(opts = {}) {
@@ -4530,7 +5330,7 @@
               <button type="button" class="proj-cl-del-btn" data-del-cl-id="${escapeHtml(item.id)}" title="Удалить запись из журнала" aria-label="Удалить">&times;</button>
             </div>
           </div>
-          <div class="proj-cl-summary">${escapeHtml(item.summary || "")}</div>
+          <div class="proj-cl-summary">${escapeHtml(formatPulseSummaryText(item.summary || ""))}</div>
           ${filesHtml}
         </div>
       `);
@@ -4545,19 +5345,22 @@
     } else {
       els.projMemoryChangelogList.innerHTML = cardsHtml.join("");
     }
+    renderProjectDefaultAgentsCard();
   }
 
-  async function openProjectMemoryModal(projName, initialTab = "passport") {
+  async function openProjectMemoryModal(projName, initialTab = "passport", initialEnvFile = ".env") {
     const targetProj = String(projName || getActiveProjectContextName() || "").trim();
     if (!targetProj || !els.projectMemoryModal) {
       showToast("Сначала выберите проект");
       return;
     }
+    const targetEnvFile = String(initialEnvFile || ".env").trim() || ".env";
     const pLow = targetProj.toLowerCase();
     resetProjectEnvStateForProject(targetProj);
+    state.projectEnv.activeFile = targetEnvFile;
     state.projectMemory.activeProject = targetProj;
     const canSettings = isAdminUser() || canUserMutateProjectGit(targetProj);
-    const canEnv = isAdminUser();
+    const canEnv = Boolean(targetProj) && canUserViewProjectEnv(targetProj);
     const reqTab =
       initialTab === "env" && canEnv
         ? "env"
@@ -4566,13 +5369,22 @@
           : initialTab === "changelog"
             ? "changelog"
             : "passport";
-    switchProjectMemoryTab(reqTab);
+    switchProjectMemoryTab(reqTab, { skipEnvAutoLoad: true });
     state.projectMemory.loading = !state.projectMemory.dataByProject.has(pLow);
     renderProjectMemoryModal({ syncInputs: true });
     let envLoadPromise = null;
     if (isAdminUser()) {
       loadProjectSettingsForModal(targetProj).catch(() => {});
-      envLoadPromise = loadProjectEnvForModal(targetProj, ".env").catch(() => null);
+    }
+    if (!state.hubAgents.loaded) {
+      loadHubAgents({ silent: true })
+        .then(() => renderProjectDefaultAgentsCard())
+        .catch(() => {});
+    } else {
+      renderProjectDefaultAgentsCard();
+    }
+    if (canEnv) {
+      envLoadPromise = loadProjectEnvForModal(targetProj, targetEnvFile).catch(() => null);
     }
     els.projectMemoryModal.classList.remove("hidden");
 
@@ -4966,8 +5778,13 @@
 
   function updateProjectEnvSaveStatusLine() {
     if (!els.projEnvSaveStatus) return;
+    const activeProj = String(state.projectMemory.activeProject || state.projectEnv.activeProject || "").trim();
+    const canEdit = canUserEditProjectEnv(activeProj);
     if (state.projectEnv.loading) {
       els.projEnvSaveStatus.textContent = "Загрузка переменных окружения…";
+    } else if (!canEdit) {
+      els.projEnvSaveStatus.textContent =
+        "Режим «Только чтение» — просмотр и копирование переменных доступны";
     } else if (state.projectEnv.saving) {
       els.projEnvSaveStatus.textContent = "Сохранение файла .env…";
     } else if (state.projectEnv.dirty) {
@@ -4983,7 +5800,9 @@
   }
 
   function renderProjectEnvTab() {
-    if (!isAdminUser()) return;
+    const activeProj = String(state.projectMemory.activeProject || state.projectEnv.activeProject || "").trim();
+    if (!canUserViewProjectEnv(activeProj)) return;
+    const canEdit = canUserEditProjectEnv(activeProj);
     const data = state.projectEnv.data;
     const entries = Array.isArray(state.projectEnv.draftEntries)
       ? state.projectEnv.draftEntries
@@ -5051,12 +5870,12 @@
       els.projEnvExampleHint.textContent = parts.join(" · ");
       if (els.projEnvImportExampleBtn) {
         els.projEnvImportExampleBtn.disabled = Boolean(
-          state.projectEnv.syncingExample || !ex.exists || missing.length === 0
+          !canEdit || state.projectEnv.syncingExample || !ex.exists || missing.length === 0
         );
       }
       if (els.projEnvExportExampleBtn) {
         els.projEnvExportExampleBtn.disabled = Boolean(
-          state.projectEnv.syncingExample || !(data && data.exists)
+          !canEdit || state.projectEnv.syncingExample || !(data && data.exists)
         );
       }
     }
@@ -5076,7 +5895,9 @@
       } else if (filtered.length === 0) {
         els.projEnvRowsList.innerHTML = q
           ? `<div class="proj-env-empty-state">По фильтру «${escapeHtml(q)}» ключей не найдено.</div>`
-          : `<div class="proj-env-empty-state">Файл ${escapeHtml(state.projectEnv.activeFile || ".env")} пока пуст. Добавьте первую переменную ниже или импортируйте из <code>.env.example</code>.</div>`;
+          : canEdit
+            ? `<div class="proj-env-empty-state">Файл ${escapeHtml(state.projectEnv.activeFile || ".env")} пока пуст. Добавьте первую переменную ниже или импортируйте из <code>.env.example</code>.</div>`
+            : `<div class="proj-env-empty-state">Файл ${escapeHtml(state.projectEnv.activeFile || ".env")} пока пуст.</div>`;
       } else {
         els.projEnvRowsList.innerHTML = filtered
           .map((entry) => {
@@ -5085,6 +5906,7 @@
             const comment = String(entry.comment || "").trim();
             const isEmpty = val === "";
             const isLocked = Boolean(entry.locked);
+            const isReadOnly = isLocked || !canEdit;
             const isRevealed = Boolean(
               state.projectEnv.revealAll || state.projectEnv.revealedKeys.has(key)
             );
@@ -5092,7 +5914,9 @@
             const copyIcon = envUiIcon("copy") || "📋";
             const delOrLockHtml = isLocked
               ? `<span class="proj-env-icon-btn is-locked-static" title="HUB_SECRET_KEY защищён для Antigravity_Hub" aria-label="Защищён">${envUiIcon("lock") || "🔒"}</span>`
-              : `<button type="button" class="proj-env-icon-btn is-danger" data-env-del-key="${escapeHtml(key)}" title="Удалить переменную" aria-label="Удалить ${escapeHtml(key)}">${envUiIcon("trash") || "🗑"}</button>`;
+              : canEdit
+                ? `<button type="button" class="proj-env-icon-btn is-danger" data-env-del-key="${escapeHtml(key)}" title="Удалить переменную" aria-label="Удалить ${escapeHtml(key)}">${envUiIcon("trash") || "🗑"}</button>`
+                : "";
             return `
               <div class="proj-env-row${isEmpty ? " is-empty" : ""}${isLocked ? " is-locked" : ""}" data-env-row-key="${escapeHtml(key)}">
                 <div class="proj-env-key-col">
@@ -5111,7 +5935,7 @@
                   placeholder="Пустое значение"
                   autocomplete="off"
                   spellcheck="false"
-                  ${isLocked ? "readonly" : ""}
+                  ${isReadOnly ? "readonly" : ""}
                 />
                 <div class="proj-env-row-actions">
                   <button type="button" class="proj-env-icon-btn" data-env-toggle-key="${escapeHtml(key)}" title="${isRevealed ? "Скрыть значение" : "Показать значение"}" aria-label="${isRevealed ? "Скрыть" : "Показать"} ${escapeHtml(key)}">${eyeIcon}</button>
@@ -5125,8 +5949,25 @@
       }
     }
 
-    if (els.projEnvRawTextarea && document.activeElement !== els.projEnvRawTextarea) {
-      els.projEnvRawTextarea.value = state.projectEnv.draftRaw;
+    const addFormEl =
+      els.projEnvAddForm ||
+      (els.projEnvTableWrap && typeof els.projEnvTableWrap.querySelector === "function"
+        ? els.projEnvTableWrap.querySelector(".proj-env-add-form")
+        : null);
+    if (addFormEl && addFormEl.classList) {
+      addFormEl.classList.toggle("hidden", !canEdit);
+    }
+
+    if (els.projEnvRawTextarea) {
+      els.projEnvRawTextarea.readOnly = !canEdit;
+      if (!canEdit) {
+        els.projEnvRawTextarea.setAttribute("readonly", "readonly");
+      } else {
+        els.projEnvRawTextarea.removeAttribute("readonly");
+      }
+      if (document.activeElement !== els.projEnvRawTextarea) {
+        els.projEnvRawTextarea.value = state.projectEnv.draftRaw;
+      }
     }
 
     const secretFiles = Array.isArray(data && data.secret_files) ? data.secret_files : [];
@@ -5160,16 +6001,15 @@
     }
 
     if (els.saveProjEnvBtn) {
-      els.saveProjEnvBtn.disabled = Boolean(state.projectEnv.saving || state.projectEnv.loading);
+      els.saveProjEnvBtn.disabled = Boolean(!canEdit || state.projectEnv.saving || state.projectEnv.loading);
     }
     updateProjectEnvSaveStatusLine();
     syncProjectEnvModeUI();
   }
 
   async function loadProjectEnvForModal(projName, relFile = ".env") {
-    if (!isAdminUser()) return null;
     const targetProj = String(projName || state.projectMemory.activeProject || "").trim();
-    if (!targetProj) return null;
+    if (!targetProj || !canUserViewProjectEnv(targetProj)) return null;
     const targetFile = String(relFile || ".env").trim() || ".env";
     state.projectEnv.activeProject = targetProj;
     state.projectEnv.activeFile = targetFile;
@@ -5195,7 +6035,8 @@
   }
 
   function addProjectEnvDraftRow() {
-    if (!isAdminUser()) return false;
+    const activeProj = String(state.projectMemory.activeProject || state.projectEnv.activeProject || "").trim();
+    if (!canUserEditProjectEnv(activeProj)) return false;
     const rawKey = els.projEnvNewKeyInput ? els.projEnvNewKeyInput.value.trim() : "";
     const rawVal = els.projEnvNewValInput ? els.projEnvNewValInput.value : "";
     const rawComment = els.projEnvNewCommentInput ? els.projEnvNewCommentInput.value.trim() : "";
@@ -5223,9 +6064,8 @@
   }
 
   async function saveProjectEnvFromModal() {
-    if (!isAdminUser()) return null;
     const projName = String(state.projectMemory.activeProject || state.projectEnv.activeProject || "").trim();
-    if (!projName || state.projectEnv.saving) return null;
+    if (!projName || !canUserEditProjectEnv(projName) || state.projectEnv.saving) return null;
 
     const isRaw = state.projectEnv.mode === "raw";
     if (isRaw && els.projEnvRawTextarea) {
@@ -5271,9 +6111,8 @@
   }
 
   async function syncProjectEnvExampleFromModal(direction) {
-    if (!isAdminUser()) return null;
     const projName = String(state.projectMemory.activeProject || state.projectEnv.activeProject || "").trim();
-    if (!projName || state.projectEnv.syncingExample) return null;
+    if (!projName || !canUserEditProjectEnv(projName) || state.projectEnv.syncingExample) return null;
     const dir = direction === "export_template" ? "export_template" : "import_missing";
 
     if (state.projectEnv.dirty) {
@@ -5395,6 +6234,11 @@
         if (!inp) return;
         const key = inp.dataset.envValKey;
         const entry = state.projectEnv.draftEntries.find((item) => item.key === key);
+        const activeProj = String(state.projectMemory.activeProject || state.projectEnv.activeProject || "").trim();
+        if (!canUserEditProjectEnv(activeProj)) {
+          if (entry) inp.value = entry.value;
+          return;
+        }
         if (!entry || entry.locked) return;
         entry.value = inp.value;
         entry.is_empty = inp.value === "";
@@ -5457,6 +6301,8 @@
 
         const delBtn = e.target.closest("[data-env-del-key]");
         if (delBtn) {
+          const activeProj = String(state.projectMemory.activeProject || state.projectEnv.activeProject || "").trim();
+          if (!canUserEditProjectEnv(activeProj)) return;
           const key = delBtn.dataset.envDelKey;
           const idx = state.projectEnv.draftEntries.findIndex((item) => item.key === key);
           if (idx < 0 || state.projectEnv.draftEntries[idx].locked) return;
@@ -5494,6 +6340,11 @@
     }
     if (els.projEnvRawTextarea) {
       els.projEnvRawTextarea.addEventListener("input", () => {
+        const activeProj = String(state.projectMemory.activeProject || state.projectEnv.activeProject || "").trim();
+        if (!canUserEditProjectEnv(activeProj)) {
+          els.projEnvRawTextarea.value = state.projectEnv.draftRaw;
+          return;
+        }
         state.projectEnv.draftRaw = els.projEnvRawTextarea.value;
         state.projectEnv.dirty = true;
         updateProjectEnvSaveStatusLine();
@@ -9029,12 +9880,35 @@
   function getSourceChatIdsForHandoffTarget(targetChatId) {
     const tid = String(targetChatId || "").trim();
     if (!tid) return [];
-    const found = new Set();
+    const bySource = new Map();
+    let seq = 0;
+    const recordSource = (rawSrcId, sentAtVal) => {
+      const srcId = String(rawSrcId || "").trim();
+      if (!srcId) return;
+      const rawStr = String(sentAtVal || "").trim();
+      const parsedMs = rawStr ? Date.parse(rawStr) : NaN;
+      const tsMs = Number.isFinite(parsedMs) ? parsedMs : -Infinity;
+      const prev = bySource.get(srcId);
+      if (!prev) {
+        bySource.set(srcId, { tsMs, rawStr, order: seq++ });
+      } else if (
+        tsMs > prev.tsMs ||
+        (tsMs === prev.tsMs && rawStr.localeCompare(prev.rawStr) > 0)
+      ) {
+        prev.tsMs = tsMs;
+        prev.rawStr = rawStr;
+      }
+    };
+
     for (const [mapKey, arr] of state.msgCodeHandoffsMap.entries()) {
       if (!Array.isArray(arr)) continue;
-      if (arr.some((h) => h && String(h.target_chat_id) === tid)) {
-        const sep = mapKey.lastIndexOf(":");
-        if (sep > 0) found.add(mapKey.slice(0, sep));
+      const sep = mapKey.lastIndexOf(":");
+      if (sep <= 0) continue;
+      const srcId = mapKey.slice(0, sep);
+      for (const h of arr) {
+        if (h && String(h.target_chat_id) === tid) {
+          recordSource(srcId, h.sent_at);
+        }
       }
     }
     const activeChatKey =
@@ -9045,8 +9919,10 @@
       for (const m of state.messages) {
         if (!m || m.role !== "assistant") continue;
         const list = getEffectiveMessageHandoffs(m, activeChatKey);
-        if (list.some((h) => h && String(h.target_chat_id) === tid)) {
-          found.add(activeChatKey);
+        for (const h of list) {
+          if (h && String(h.target_chat_id) === tid) {
+            recordSource(activeChatKey, h.sent_at);
+          }
         }
       }
     }
@@ -9055,15 +9931,24 @@
       for (const m of entry.messages) {
         if (!m || m.role !== "assistant") continue;
         const list = getEffectiveMessageHandoffs(m, String(cid));
-        if (list.some((h) => h && String(h.target_chat_id) === tid)) {
-          found.add(String(cid));
+        for (const h of list) {
+          if (h && String(h.target_chat_id) === tid) {
+            recordSource(String(cid), h.sent_at);
+          }
         }
       }
     }
-    return Array.from(found);
+    return Array.from(bySource.entries())
+      .sort((a, b) => {
+        if (b[1].tsMs !== a[1].tsMs) return b[1].tsMs - a[1].tsMs;
+        const cmp = b[1].rawStr.localeCompare(a[1].rawStr);
+        if (cmp !== 0) return cmp;
+        return b[1].order - a[1].order;
+      })
+      .map(([srcId]) => srcId);
   }
 
-  function findTargetHqChatForReturn(execChat) {
+  function findTargetHqChatForReturn(execChat, targetMsg = null, messagesList = null) {
     if (!execChat || execChat.kind !== "project" || execChat.access_mode === "read_only") {
       return null;
     }
@@ -9091,13 +9976,114 @@
       ingestList(getKnownProjectChats(projName));
     }
 
-    const sourceIds = getSourceChatIdsForHandoffTarget(execId);
+    const resolveLiveCandidateById = (rawChatId) => {
+      const cleanId = String(rawChatId || "").trim();
+      if (!cleanId || cleanId === execId || cleanId.startsWith("desktop:")) return null;
+      if (state.deletedChatIds && state.deletedChatIds.has(cleanId)) return null;
+      const found = byId.get(cleanId) || findChatObjectAnywhere(cleanId);
+      if (!found || !found.id) return null;
+      const foundId = String(found.id).trim();
+      if (!foundId || foundId === execId || foundId.startsWith("desktop:")) return null;
+      if (state.deletedChatIds && state.deletedChatIds.has(foundId)) return null;
+      return found;
+    };
+
+    let effectiveMessages = [];
+    if (Array.isArray(messagesList)) {
+      effectiveMessages = messagesList;
+    } else if (
+      String(state.activeChatId || "") === execId &&
+      !state.viewingDesktopConv &&
+      Array.isArray(state.messages)
+    ) {
+      effectiveMessages = state.messages;
+    } else if (tabViewCache.has(execId)) {
+      const cached = tabViewCache.get(execId);
+      if (cached && Array.isArray(cached.messages)) {
+        effectiveMessages = cached.messages;
+      }
+    }
+
     let archivedSourceFallback = null;
-    for (const srcId of sourceIds) {
-      const cleanSrc = String(srcId || "").trim();
-      if (!cleanSrc || cleanSrc.startsWith("desktop:")) continue;
-      if (byId.has(cleanSrc)) {
-        const srcCandidate = byId.get(cleanSrc);
+
+    if (effectiveMessages.length > 0) {
+      let startIdx = effectiveMessages.length - 1;
+      const targetMsgId =
+        targetMsg && typeof targetMsg === "object" ? targetMsg.id : targetMsg;
+      if (targetMsgId !== undefined && targetMsgId !== null && String(targetMsgId) !== "") {
+        const foundIdx = effectiveMessages.findIndex(
+          (m) => m && m.id !== undefined && m.id !== null && String(m.id) === String(targetMsgId)
+        );
+        if (foundIdx >= 0) startIdx = foundIdx;
+      }
+
+      for (let i = startIdx; i >= 0; i--) {
+        const m = effectiveMessages[i];
+        if (!m || m.role !== "user") continue;
+        const meta =
+          m.usage &&
+          m.usage.handoff_meta &&
+          typeof m.usage.handoff_meta === "object" &&
+          !Array.isArray(m.usage.handoff_meta)
+            ? m.usage.handoff_meta
+            : null;
+        const metaKind = meta ? String(meta.kind || "").trim().toLowerCase() : "";
+        if (metaKind === "hq_report") continue;
+
+        const rawStr = String(m.content || "");
+        const preFwdCleaned =
+          rawStr && typeof stripInjectedSystemBlocksKeepForwarded === "function"
+            ? stripInjectedSystemBlocksKeepForwarded(rawStr)
+            : rawStr;
+        const cleanText =
+          rawStr && typeof extractCleanUserTurnBody === "function"
+            ? extractCleanUserTurnBody(rawStr, 0)
+            : preFwdCleaned;
+
+        const specMatch = cleanText
+          ? cleanText.match(/^Реализуй\s+утвержд[ёе]нный\s+план\s+из\s+диалога\s+«([^»\n]+)»/i)
+          : null;
+        const fwdBlk =
+          preFwdCleaned && typeof matchFirstForwardedMessagesBlock === "function"
+            ? matchFirstForwardedMessagesBlock(preFwdCleaned)
+            : null;
+        let fwdSourceTitle = "";
+        if (fwdBlk && fwdBlk.attrs) {
+          const sm = fwdBlk.attrs.match(/\bsource\s*=\s*"([^"]*)"/i);
+          if (sm && sm[1]) fwdSourceTitle = sm[1].trim();
+        }
+
+        const isIncomingMeta = Boolean(
+          meta && (metaKind || meta.source_chat_id || meta.source_title)
+        );
+        if (!isIncomingMeta && !specMatch && !fwdBlk) continue;
+
+        let srcChatId = meta ? String(meta.source_chat_id || "").trim() : "";
+        const srcTitle = String(
+          (meta && meta.source_title) || (specMatch && specMatch[1]) || fwdSourceTitle || ""
+        ).trim();
+        if (!srcChatId && srcTitle) {
+          srcChatId =
+            (typeof resolveSiblingChatIdByTitle === "function"
+              ? resolveSiblingChatIdByTitle(projName, srcTitle, execId)
+              : "") ||
+            (typeof resolveRegularChatIdByTitle === "function"
+              ? resolveRegularChatIdByTitle(srcTitle, execId)
+              : "");
+        }
+
+        const srcChat = srcChatId ? resolveLiveCandidateById(srcChatId) : null;
+        if (srcChat) {
+          if (!srcChat.is_archived) return srcChat;
+          if (!archivedSourceFallback) archivedSourceFallback = srcChat;
+        }
+        break;
+      }
+    } else {
+      const sourceIds = getSourceChatIdsForHandoffTarget(execId);
+      for (const srcId of sourceIds) {
+        const srcCandidate = resolveLiveCandidateById(srcId);
+        if (!srcCandidate) continue;
         if (!srcCandidate.is_archived) return srcCandidate;
         if (!archivedSourceFallback) archivedSourceFallback = srcCandidate;
       }
@@ -9581,12 +10567,11 @@
         let liveStatusHtml = "";
         if (!isDeleted) {
           const qCount = getChatQueueCount(tid);
-          const isRun = Boolean(
-            isChatGenerating(tid) ||
-              state.compactingChats.has(tid) ||
-              (liveChat && liveChat.is_generating)
+          const isGen = Boolean(isChatGenerating(tid) || (liveChat && liveChat.is_generating));
+          const isCmp = Boolean(
+            state.compactingChats.has(tid) || (liveChat && liveChat.is_compacting)
           );
-          if (isRun) {
+          if (isGen) {
             const runLabel = qCount > 0 ? `Выполняется · +${qCount} в оч.` : "Выполняется";
             const runTip =
               qCount > 0
@@ -9595,6 +10580,10 @@
             liveStatusHtml =
               `<span class="mch-state-pill is-running" title="${escapeHtml(runTip)}">` +
               `<span class="mch-live-dot"></span><span>${escapeHtml(runLabel)}</span></span>`;
+          } else if (isCmp) {
+            liveStatusHtml =
+              `<span class="mch-state-pill is-compacting" title="В рабочей вкладке выполняется сжатие контекста">` +
+              `<span class="mch-live-dot"></span><span>Сжатие…</span></span>`;
           } else if (qCount > 0) {
             liveStatusHtml =
               `<span class="mch-state-pill is-queued" title="Задач в очереди: ${qCount}">` +
@@ -9713,6 +10702,51 @@
 
   function refreshAllHandoffChipsLive() {
     refreshVisibleMessageHandoffChips();
+  }
+
+  function markCachedTabsWithHandoffTargetDirty(targetChatId) {
+    const tid = String(targetChatId || "").trim();
+    if (!tid || !(tabViewCache instanceof Map)) return;
+    for (const [cachedCid, entry] of tabViewCache.entries()) {
+      if (!entry || String(cachedCid) === tid) continue;
+      const msgs = Array.isArray(entry.messages) ? entry.messages : [];
+      let touchesTarget = false;
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        const m = msgs[i];
+        if (!m || m.role !== "assistant") continue;
+        const handoffs = getEffectiveMessageHandoffs(m, String(cachedCid));
+        if (
+          Array.isArray(handoffs) &&
+          handoffs.some((h) => h && String(h.target_chat_id || "") === tid)
+        ) {
+          touchesTarget = true;
+          break;
+        }
+      }
+      if (!touchesTarget) continue;
+      entry.domNeedsReconcile = true;
+      if (entry.domFragment && typeof entry.domFragment.querySelectorAll === "function") {
+        const chips = entry.domFragment.querySelectorAll(
+          `.msg-code-handoff-chip[data-open-handoff-chat="${CSS.escape(tid)}"]`
+        );
+        for (const chip of chips) {
+          const row =
+            typeof chip.closest === "function"
+              ? chip.closest(".msg-row.assistant[data-msg-id]")
+              : null;
+          const mid = row && row.dataset ? String(row.dataset.msgId || "") : "";
+          const msgObj = mid ? msgs.find((x) => x && String(x.id) === mid) : null;
+          const box =
+            row && typeof row.querySelector === "function"
+              ? row.querySelector(".msg-code-handoffs")
+              : null;
+          if (msgObj && box) {
+            const hs = getEffectiveMessageHandoffs(msgObj, String(cachedCid));
+            box.innerHTML = buildMessageCodeHandoffsInnerHtml(hs);
+          }
+        }
+      }
+    }
   }
 
   function updateCachedTabMessageHandoffs(chatId, msgId, handoffs) {
@@ -10073,6 +11107,33 @@
     return false;
   }
 
+  function findStagedHqDraftTargetChat(sourceChatId, msgId) {
+    const cid = String(sourceChatId || "").trim();
+    const mid = String(msgId ?? "").trim();
+    if (!cid || !mid || !(state.chatDrafts instanceof Map)) return null;
+    const matchesPendingObj = (obj) =>
+      Boolean(
+        obj &&
+          String(obj.sourceChatId || "") === cid &&
+          String(obj.sourceMsgId ?? "") === mid
+      );
+    for (const [draftKey, draft] of state.chatDrafts.entries()) {
+      if (!draft || typeof draftKey !== "string" || !draftKey.startsWith("chat:")) continue;
+      const draftChatId = draftKey.slice(5).trim();
+      if (!draftChatId || draftChatId === cid) continue;
+      if (state.deletedChatIds && state.deletedChatIds.has(draftChatId)) continue;
+      if (
+        !getEffectivePendingHqReturns(draft).some(matchesPendingObj) &&
+        !matchesPendingObj(draft.pendingHqReturnExpandedSource)
+      ) {
+        continue;
+      }
+      const targetChat = findChatObjectAnywhere(draftChatId);
+      if (targetChat && targetChat.id) return targetChat;
+    }
+    return null;
+  }
+
   function buildMessageHqReturnsInnerHtml(hqReturns) {
     if (!Array.isArray(hqReturns) || hqReturns.length === 0) return "";
     const chipsHtml = hqReturns
@@ -10362,8 +11423,14 @@
     }
   }
 
+  const MAX_REFERENCED_CHATS = 12;
+  const MAX_PENDING_HQ_RETURNS = 12;
+  const MAX_MENTION_MENU_ITEMS = 24;
+
   function getEffectivePendingHqReturns(holder = state) {
-    let list = Array.isArray(holder.pendingHqReturns) ? holder.pendingHqReturns.filter(Boolean).slice(0, 4) : [];
+    let list = Array.isArray(holder.pendingHqReturns)
+      ? holder.pendingHqReturns.filter(Boolean).slice(0, MAX_PENDING_HQ_RETURNS)
+      : [];
     const first = holder.pendingHqReturn;
     if (first && list[0] !== first) {
       const idx = list.findIndex(x => x.sourceChatId === first.sourceChatId);
@@ -13331,21 +14398,35 @@
   }
 
   function syncHandoffModelPickerUI(opts = {}) {
-    const groups = buildGroupedModels(state.models);
     const selectedId = pickValidModelOptionId(
       state.sendToCode.selectedModel || (els.modelSelect && els.modelSelect.value)
     );
     state.sendToCode.selectedModel = selectedId;
+    const groups = buildGroupedModels(state.models, selectedId);
 
     let activeEntry = null;
-    for (const g of groups) {
-      for (const it of g.items) {
-        if (it.id === selectedId) {
-          activeEntry = it;
-          break;
+    if (isOpenRouterModelId(selectedId)) {
+      const { slug } = parseOpenRouterModelId(selectedId);
+      const meta = findOpenRouterModelMeta(slug) || {};
+      activeEntry = parseModelEntry(
+        {
+          ...meta,
+          id: selectedId,
+          label: humanizeModelId(selectedId),
+          family: "openrouter",
+        },
+        0
+      );
+    } else {
+      for (const g of groups) {
+        for (const it of g.items) {
+          if (it.id === selectedId) {
+            activeEntry = it;
+            break;
+          }
         }
+        if (activeEntry) break;
       }
-      if (activeEntry) break;
     }
     if (!activeEntry && groups[0] && groups[0].items[0]) {
       activeEntry = groups[0].items[0];
@@ -13419,6 +14500,10 @@
     const handoffMenuAccHtml = renderTabAccountSelectorBoxHtml(selectedId, "handoff");
     if (handoffMenuAccHtml) htmlParts.push(handoffMenuAccHtml);
     for (const g of groups) {
+      if (g.meta.key === "openrouter") {
+        htmlParts.push(renderOpenRouterPickerGroupHtml(g.items, selectedId, "handoff"));
+        continue;
+      }
       const rowsHtml = [];
       let prevSeries = null;
       for (const item of g.items) {
@@ -14257,6 +15342,22 @@
 
     if (els.handoffModelMenu) {
       els.handoffModelMenu.addEventListener("click", (e) => {
+        const effBtn = e.target.closest("[data-or-effort]");
+        if (effBtn && !effBtn.disabled) {
+          e.preventDefault();
+          e.stopPropagation();
+          applyOpenRouterEffortChoice(effBtn.dataset.orEffort || "auto", "handoff");
+          return;
+        }
+        const catBtn = e.target.closest("[data-open-or-catalog]");
+        if (catBtn) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeHandoffModelMenu();
+          if (state.openrouter) state.openrouter.catalogTarget = "handoff";
+          openOpenRouterModal("catalog");
+          return;
+        }
         const accBtn = e.target.closest("[data-tab-acc-provider]");
         if (accBtn) {
           e.preventDefault();
@@ -15379,7 +16480,7 @@
         return aArch - bArch;
       });
 
-    state.chatMention.items = candidates.slice(0, 8);
+    state.chatMention.items = candidates.slice(0, MAX_MENTION_MENU_ITEMS);
     if (state.chatMention.activeIndex >= state.chatMention.items.length) {
       state.chatMention.activeIndex = Math.max(0, state.chatMention.items.length - 1);
     }
@@ -15455,6 +16556,13 @@
       <div class="chat-mention-list">${rowsHtml}</div>
     `;
     els.chatMentionMenu.classList.remove("hidden");
+    const actEl =
+      typeof els.chatMentionMenu.querySelector === "function"
+        ? els.chatMentionMenu.querySelector(".chat-mention-item.is-active")
+        : null;
+    if (actEl && typeof actEl.scrollIntoView === "function") {
+      actEl.scrollIntoView({ block: "nearest" });
+    }
   }
 
   function openChatMentionMenu({ query = "", triggerIndex = -1 } = {}) {
@@ -15525,8 +16633,8 @@
     const existingIdx = (state.pendingReferencedChats || []).findIndex(
       (rc) => rc && rc.id === chatObj.id
     );
-    if (existingIdx < 0 && (state.pendingReferencedChats || []).length >= 3) {
-      showToast("Можно прикрепить до 3 связанных диалогов к одному сообщению");
+    if (existingIdx < 0 && (state.pendingReferencedChats || []).length >= MAX_REFERENCED_CHATS) {
+      showToast(`Можно прикрепить до ${MAX_REFERENCED_CHATS} связанных диалогов к одному сообщению`);
       closeChatMentionMenu();
       return;
     }
@@ -15747,10 +16855,20 @@
       state.unreadCompletedChats = new Map(trimmed);
       const userKey = getRadarUserKey();
       const serialized = JSON.stringify(trimmed);
-      localStorage.setItem(`agy_hub_unread_done_${userKey}`, serialized);
-      localStorage.setItem(`agy_hub_radar_unread_${userKey}`, serialized);
+      if (
+        userKey !== lastSavedUnreadCompletedKey ||
+        serialized !== lastSavedUnreadCompletedRaw
+      ) {
+        localStorage.setItem(`agy_hub_unread_done_${userKey}`, serialized);
+        localStorage.setItem(`agy_hub_radar_unread_${userKey}`, serialized);
+        lastSavedUnreadCompletedKey = userKey;
+        lastSavedUnreadCompletedRaw = serialized;
+      }
     } catch {}
   }
+
+  let lastSavedUnreadCompletedKey = "";
+  let lastSavedUnreadCompletedRaw = "";
 
   function saveWatchedRunningState() {
     try {
@@ -17213,6 +18331,7 @@
       positionModelPickerMenu();
     }
     positionNewContextMenu();
+    repositionChatAgentsPopover();
   }
 
   function bindNewContextEvents() {
@@ -17933,13 +19052,35 @@
     syncBackgroundAlertsUI();
   }
 
+  let sidebarRenderRaf = 0;
+
   function renderSidebarSafe() {
     if (state.sidebarPointerDown || state.dragChatId || state.dragProjectName) {
       state.sidebarRenderDeferred = true;
       return;
     }
     state.sidebarRenderDeferred = false;
-    renderUnifiedSidebar();
+    const skipAutoInit = Boolean(
+      (typeof window !== "undefined" && window.__AGY_SKIP_AUTO_INIT__) ||
+        (typeof globalThis !== "undefined" && globalThis.__AGY_SKIP_AUTO_INIT__)
+    );
+    const forceTestRaf = Boolean(
+      (typeof window !== "undefined" && window.__AGY_TEST_RAF_COALESCE__) ||
+        (typeof globalThis !== "undefined" && globalThis.__AGY_TEST_RAF_COALESCE__)
+    );
+    if ((skipAutoInit && !forceTestRaf) || typeof requestAnimationFrame !== "function") {
+      renderUnifiedSidebar();
+      return;
+    }
+    if (sidebarRenderRaf) return;
+    sidebarRenderRaf = requestAnimationFrame(() => {
+      sidebarRenderRaf = 0;
+      if (state.sidebarPointerDown || state.dragChatId || state.dragProjectName) {
+        state.sidebarRenderDeferred = true;
+        return;
+      }
+      renderUnifiedSidebar();
+    });
   }
 
   function stopSidebarDragAutoScroll() {
@@ -18001,54 +19142,75 @@
     }, delayMs);
   }
 
+  let sidebarRefreshSeq = 0;
+  let sidebarRefreshInFlight = null;
+  let sidebarRefreshInFlightQuery = null;
+
   async function refreshSidebarLists() {
     const qRaw = state.searchQuery || "";
-    const qEnc = encodeURIComponent(qRaw);
-    const tasks = [apiFetch(`/api/chats?query=${qEnc}`)];
-    if (!Array.isArray(state.projects) || state.projects.length === 0) {
-      tasks.push(loadProjects({ silentRender: true }).catch(() => {}));
+    if (sidebarRefreshInFlight && sidebarRefreshInFlightQuery === qRaw) {
+      return sidebarRefreshInFlight;
     }
-    const [data] = await Promise.all(tasks);
-    state.chats = (data && data.chats) || [];
+    const reqSeq = ++sidebarRefreshSeq;
+    const runPromise = (async () => {
+      const qEnc = encodeURIComponent(qRaw);
+      const tasks = [apiFetch(`/api/chats?query=${qEnc}`)];
+      if (!Array.isArray(state.projects) || state.projects.length === 0) {
+        tasks.push(loadProjects({ silentRender: true }).catch(() => {}));
+      }
+      const [data] = await Promise.all(tasks);
+      if (reqSeq !== sidebarRefreshSeq) return;
+      state.chats = (data && data.chats) || [];
 
-    if (!qRaw.trim() && state.projectChatsCache instanceof Map) {
-      const byProj = new Map();
-      for (const c of state.chats) {
-        if (c && c.kind === "project" && c.project_name) {
-          const pKey = String(c.project_name).toLowerCase();
-          if (!byProj.has(pKey)) byProj.set(pKey, []);
-          byProj.get(pKey).push(c);
+      if (!qRaw.trim() && state.projectChatsCache instanceof Map) {
+        const byProj = new Map();
+        for (const c of state.chats) {
+          if (c && c.kind === "project" && c.project_name) {
+            const pKey = String(c.project_name).toLowerCase();
+            if (!byProj.has(pKey)) byProj.set(pKey, []);
+            byProj.get(pKey).push(c);
+          }
+        }
+        const now = Date.now();
+        for (const p of state.projects || []) {
+          const pKey = String(p.name || "").toLowerCase();
+          if (pKey) {
+            state.projectChatsCache.set(pKey, {
+              ts: now,
+              chats: (byProj.get(pKey) || []).slice(),
+            });
+          }
         }
       }
-      const now = Date.now();
-      for (const p of state.projects || []) {
-        const pKey = String(p.name || "").toLowerCase();
-        if (pKey) {
-          state.projectChatsCache.set(pKey, {
-            ts: now,
-            chats: (byProj.get(pKey) || []).slice(),
-          });
+
+      reconcileGeneratingFromChats(state.chats, { isFullList: !qRaw.trim() });
+      reconcileOpenTabsWithChats();
+      if (data && Array.isArray(data.folders)) {
+        state.folders = data.folders;
+      }
+
+      if (isAdminUser() && state.desktopSpoilerOpen.size > 0) {
+        for (const projName of state.desktopSpoilerOpen) {
+          loadDesktopConvsForProject(projName, qRaw, { silentRender: true })
+            .then(() => renderSidebarSafe("current"))
+            .catch(() => {});
         }
       }
-    }
 
-    reconcileGeneratingFromChats(state.chats, { isFullList: !qRaw.trim() });
-    reconcileOpenTabsWithChats();
-    if (data && Array.isArray(data.folders)) {
-      state.folders = data.folders;
-    }
-
-    if (isAdminUser() && state.desktopSpoilerOpen.size > 0) {
-      for (const projName of state.desktopSpoilerOpen) {
-        loadDesktopConvsForProject(projName, qRaw, { silentRender: true })
-          .then(() => renderSidebarSafe("current"))
-          .catch(() => {});
+      renderSidebarSafe("current");
+      syncComposerState();
+      hydrateColdChatQueues(state.chats).catch(() => {});
+    })();
+    sidebarRefreshInFlight = runPromise;
+    sidebarRefreshInFlightQuery = qRaw;
+    try {
+      return await runPromise;
+    } finally {
+      if (sidebarRefreshInFlight === runPromise) {
+        sidebarRefreshInFlight = null;
+        sidebarRefreshInFlightQuery = null;
       }
     }
-
-    renderSidebarSafe("current");
-    syncComposerState();
-    hydrateColdChatQueues(state.chats).catch(() => {});
   }
 
   function clearDragIndicators() {
@@ -19870,11 +21032,14 @@
 
   // ===================== BROWSER MULTI-TABS ENGINE & VIEW CACHE =====================
   const MAX_OPEN_TABS = 16;
-  const MAX_CACHED_DOM_FRAGMENTS = 4;
+  const MAX_CACHED_DOM_FRAGMENTS =
+    typeof window !== "undefined" && Number(window.innerWidth) > 768 ? 8 : 4;
   const SNAPSHOT_MAX_MESSAGES = 25;
   const SNAPSHOT_MAX_MSG_CHARS = 16000;
   const tabViewCache = new Map();
   let snapshotSaveTimer = null;
+  let snapshotIdleHandle = null;
+  let lastSavedActiveSnapshotSig = "";
   let chatSkeletonTimer = null;
 
   function getTabViewCache(chatId) {
@@ -19891,9 +21056,13 @@
       tabViewCache.delete(chatId);
     }
     tabViewCache.set(chatId, entry);
+    const maxDomFragments =
+      typeof window !== "undefined" && Number(window.innerWidth) > 768
+        ? Math.max(MAX_CACHED_DOM_FRAGMENTS, 8)
+        : MAX_CACHED_DOM_FRAGMENTS;
     let fragments = 0;
     for (const cached of [...tabViewCache.values()].reverse()) {
-      if (cached.domFragment && ++fragments > MAX_CACHED_DOM_FRAGMENTS) {
+      if (cached.domFragment && ++fragments > maxDomFragments) {
         cached.domFragment = null;
         cached.domMessages = null;
         cached.domDirty = true;
@@ -19960,16 +21129,64 @@
     };
   }
 
-  function saveActiveChatSnapshotNow() {
+  function computeActiveChatSnapshotSig(key, c, cleanMsgs) {
+    const tail = cleanMsgs.slice(-SNAPSHOT_MAX_MESSAGES);
+    const cs = state.contextStats;
+    const parts = [
+      key,
+      c.id || "",
+      c.title || "",
+      c.model || "",
+      c.access_mode || "",
+      c.pinned ? "1" : "0",
+      c.is_archived ? "1" : "0",
+      c.folder || "",
+      c.icon || "",
+      c.updated_at || "",
+      String(c.compacted_up_to_msg_id || 0),
+      String(c.compacted_count || 0),
+      cs ? `${cs.used_tokens || 0}:${cs.pct || 0}` : "",
+      String(cleanMsgs.length),
+    ];
+    for (let i = 0; i < tail.length; i++) {
+      const m = tail[i];
+      if (!m) continue;
+      const contentStr = String(m.content || "");
+      const tcLen = Array.isArray(m.tool_calls) ? m.tool_calls.length : 0;
+      parts.push(
+        `${m.id}|${m.status || ""}|${contentStr.length}:${fastTextHash32(contentStr)}|${m.has_thinking ? 1 : 0}|${m.bookmarked ? 1 : 0}|${m.custom_title || ""}|${m.auto_title || ""}|${tcLen}`
+      );
+    }
+    return parts.join("\x1f");
+  }
+
+  function cancelPendingActiveChatSnapshot() {
     if (snapshotSaveTimer) {
       clearTimeout(snapshotSaveTimer);
       snapshotSaveTimer = null;
     }
+    if (snapshotIdleHandle !== null) {
+      if (typeof cancelIdleCallback === "function") {
+        try {
+          cancelIdleCallback(snapshotIdleHandle);
+        } catch {}
+      }
+      snapshotIdleHandle = null;
+    }
+  }
+
+  function saveActiveChatSnapshotNow() {
+    cancelPendingActiveChatSnapshot();
     if (!state.activeChatId || !state.activeChat || state.viewingDesktopConv) {
       return;
     }
     const c = state.activeChat;
     const cleanMsgs = (state.messages || []).filter((m) => m && !m._optimistic);
+    const key = getActiveViewSnapshotKey();
+    const nextSig = computeActiveChatSnapshotSig(key, c, cleanMsgs);
+    if (nextSig === lastSavedActiveSnapshotSig) {
+      return;
+    }
     const buildPayload = (msgLimit, charCap) => ({
       v: 1,
       ts: Date.now(),
@@ -20006,32 +21223,41 @@
         .map((m) => buildCompactSnapshotMessage(m, charCap)),
     });
 
-    const key = getActiveViewSnapshotKey();
     try {
       localStorage.setItem(
         key,
         JSON.stringify(buildPayload(SNAPSHOT_MAX_MESSAGES, SNAPSHOT_MAX_MSG_CHARS))
       );
+      lastSavedActiveSnapshotSig = nextSig;
     } catch {
       try {
         localStorage.setItem(key, JSON.stringify(buildPayload(10, 6000)));
+        lastSavedActiveSnapshotSig = nextSig;
       } catch {}
     }
   }
 
   function scheduleSaveActiveChatSnapshot(delayMs = 420) {
-    if (snapshotSaveTimer) return;
+    if (snapshotSaveTimer || snapshotIdleHandle !== null) return;
     snapshotSaveTimer = setTimeout(() => {
       snapshotSaveTimer = null;
-      saveActiveChatSnapshotNow();
+      if (typeof requestIdleCallback === "function") {
+        snapshotIdleHandle = requestIdleCallback(
+          () => {
+            snapshotIdleHandle = null;
+            saveActiveChatSnapshotNow();
+          },
+          { timeout: 1500 }
+        );
+      } else {
+        saveActiveChatSnapshotNow();
+      }
     }, delayMs);
   }
 
   function clearActiveChatSnapshot() {
-    if (snapshotSaveTimer) {
-      clearTimeout(snapshotSaveTimer);
-      snapshotSaveTimer = null;
-    }
+    cancelPendingActiveChatSnapshot();
+    lastSavedActiveSnapshotSig = "";
     try {
       localStorage.removeItem(getActiveViewSnapshotKey());
     } catch {}
@@ -20707,7 +21933,8 @@
     )
       ? 1
       : 0;
-    return `${m.id}|${m.role}|${m.status || "done"}|${(m.content || "").length}|${tcArr.length}:${tcSig}|${attLen}|${hasTh}|${streamThLen}|${thAct}|${uTok}:${uDur}:${genStart}|${refSig}|${hoSig}|${hqrSig}|${envMetaKind}|${bm}|${pm}`;
+    const activePin = state.activeChat && state.activeChat.pinned ? 1 : 0;
+    return `${m.id}|${m.role}|${m.status || "done"}|${(m.content || "").length}|${tcArr.length}:${tcSig}|${attLen}|${hasTh}|${streamThLen}|${thAct}|${uTok}:${uDur}:${genStart}|${refSig}|${hoSig}|${hqrSig}|${envMetaKind}|${bm}|${pm}|${activePin}`;
   }
 
   function computeMessagesSignature(messages, chat) {
@@ -20792,6 +22019,153 @@
     });
   }
 
+  function normalizeMessageTextForDedup(raw) {
+    return String(raw || "").replace(/\r\n/g, "\n").trim();
+  }
+
+  function ensureHqReturnUid(rawUid) {
+    const clean = String(rawUid || "").trim().slice(0, 64);
+    if (clean) return clean;
+    return `hqr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  function findMatchingOptimisticUserIdx(msgs, serverMsg) {
+    if (!Array.isArray(msgs) || !serverMsg) return -1;
+    const srvClientId =
+      serverMsg.usage && typeof serverMsg.usage === "object"
+        ? String(serverMsg.usage.client_msg_id || "").trim()
+        : "";
+    if (srvClientId) {
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        const m = msgs[i];
+        if (!m || !m._optimistic || m.role !== "user") continue;
+        const optClientId =
+          m.usage && typeof m.usage === "object"
+            ? String(m.usage.client_msg_id || "").trim()
+            : "";
+        if (optClientId && optClientId === srvClientId) {
+          return i;
+        }
+      }
+    }
+    const srvNorm = normalizeMessageTextForDedup(serverMsg.content);
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (!m || !m._optimistic || m.role !== "user") continue;
+      if (normalizeMessageTextForDedup(m.content) === srvNorm) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  function buildMessageDomPreservingOpenEnvelope(msg, existingRow) {
+    const wasEnvOpen = Boolean(
+      existingRow &&
+        typeof existingRow.querySelector === "function" &&
+        existingRow.querySelector("details.hec-details[open]")
+    );
+    const nextRow = buildMessageDom(msg);
+    if (wasEnvOpen && nextRow && typeof nextRow.querySelector === "function") {
+      const nextDetails = nextRow.querySelector("details.hec-details");
+      const nextBody = nextRow.querySelector("[data-hec-lazy-body]");
+      if (nextDetails) nextDetails.open = true;
+      if (nextBody && nextBody.dataset && nextBody.dataset.rendered !== "1") {
+        nextBody.innerHTML = renderMarkdownSafe(
+          nextRow._envelopeBodyMarkdown || stripTaskProfileFromText((msg && msg.content) || "")
+        );
+        nextBody.dataset.rendered = "1";
+      }
+    }
+    return nextRow;
+  }
+
+  function removeOptimisticByClientMsgId(chatId, clientMsgId, opts = {}) {
+    const cid = String(chatId || "").trim();
+    const cmid = String(clientMsgId || "").trim();
+    const skipDom = Boolean(opts.skipDom);
+    const allowTrailingFallback = Boolean(opts.allowTrailingFallback);
+
+    const matchesOpt = (m, idx, arr) => {
+      if (!m || !m._optimistic || m.role !== "user") return false;
+      if (cmid) {
+        const mCid =
+          m.usage && typeof m.usage === "object" ? String(m.usage.client_msg_id || "").trim() : "";
+        return mCid === cmid;
+      }
+      return allowTrailingFallback && idx === arr.length - 1;
+    };
+
+    if (cid && String(state.activeChatId || "") === cid && Array.isArray(state.messages)) {
+      const removedIds = [];
+      for (let i = state.messages.length - 1; i >= 0; i--) {
+        if (matchesOpt(state.messages[i], i, state.messages)) {
+          removedIds.push(String(state.messages[i].id));
+          state.messages.splice(i, 1);
+        }
+      }
+      if (!skipDom && els.messagesList) {
+        let removedAnyDom = false;
+        for (const rid of removedIds) {
+          const row = els.messagesList.querySelector(`[data-msg-id="${CSS.escape(rid)}"]`);
+          if (row) {
+            row.remove();
+            removedAnyDom = true;
+          }
+        }
+        if (cmid && typeof els.messagesList.querySelectorAll === "function") {
+          for (const row of els.messagesList.querySelectorAll(":scope > .msg-row[data-msg-id]")) {
+            const rid = String((row.dataset && row.dataset.msgId) || "");
+            const rowCmid = String((row.dataset && row.dataset.clientMsgId) || "").trim();
+            if (rid.startsWith("__opt_") && rowCmid === cmid) {
+              row.remove();
+              removedAnyDom = true;
+            }
+          }
+        }
+        if (removedAnyDom) {
+          syncMessageDateDividers(els.messagesList);
+          syncMessageSelectDomRows();
+          refreshChatOutline({ preserveOpenScroll: true });
+          scheduleSaveActiveChatSnapshot();
+        }
+      }
+    }
+
+    if (cid && tabViewCache instanceof Map && tabViewCache.has(cid)) {
+      const entry = tabViewCache.get(cid);
+      if (entry && Array.isArray(entry.messages)) {
+        const removedCachedIds = [];
+        for (let i = entry.messages.length - 1; i >= 0; i--) {
+          if (matchesOpt(entry.messages[i], i, entry.messages)) {
+            removedCachedIds.push(String(entry.messages[i].id));
+            entry.messages.splice(i, 1);
+          }
+        }
+        if (removedCachedIds.length > 0 || cmid) {
+          if (entry.domFragment && typeof entry.domFragment.querySelectorAll === "function") {
+            for (const rid of removedCachedIds) {
+              const r = entry.domFragment.querySelector(`[data-msg-id="${CSS.escape(rid)}"]`);
+              if (r) r.remove();
+            }
+            if (cmid) {
+              for (const r of entry.domFragment.querySelectorAll(".msg-row[data-msg-id]")) {
+                const rid = String((r.dataset && r.dataset.msgId) || "");
+                const rowCmid = String((r.dataset && r.dataset.clientMsgId) || "").trim();
+                if (rid.startsWith("__opt_") && rowCmid === cmid) {
+                  r.remove();
+                }
+              }
+            }
+          }
+          if (removedCachedIds.length > 0) {
+            entry.domNeedsReconcile = true;
+          }
+        }
+      }
+    }
+  }
+
   function reconcileMessagesDomIncrementally(prevMessages, prevChat, nextMessages, nextChat) {
     const prevArr = Array.isArray(prevMessages) ? prevMessages : [];
     const nextArr = Array.isArray(nextMessages) ? nextMessages : [];
@@ -20811,18 +22185,107 @@
       return;
     }
 
-    if ((state.renderedStartIdx || 0) > 0) {
+    if ((state.renderedStartIdx || 0) > 0 && els.messagesList) {
       const start = state.renderedStartIdx;
       const anchor = prevArr[start];
-      const nextStart = anchor ? nextArr.findIndex(m => String(m.id) === String(anchor.id)) : -1;
-      if (nextStart >= 0 && domRowCount === prevArr.length - start) {
-        const previousById = new Map(prevArr.map(m => [String(m.id), m]));
-        for (const m of nextArr.slice(nextStart)) {
-          const old = previousById.get(String(m.id));
-          const row = els.messagesList.querySelector(`[data-msg-id="${CSS.escape(String(m.id))}"]`);
-          if (!row) els.messagesList.appendChild(buildMessageDom(m));
-          else if (!old || computeMessageItemSig(old) !== computeMessageItemSig(m)) row.replaceWith(buildMessageDom(m));
+      const nextStart = anchor ? nextArr.findIndex((m) => String(m.id) === String(anchor.id)) : -1;
+      const hasSkeletonInDom = Boolean(
+        els.messagesList.querySelector && els.messagesList.querySelector(".chat-loading-skeleton")
+      );
+      if (nextStart >= 0 && !hasSkeletonInDom && !activePrependJob) {
+        const previousById = new Map(prevArr.map((m) => [String(m.id), m]));
+        const visibleSlice = nextArr.slice(nextStart);
+        const visibleIdSet = new Set(visibleSlice.map((m) => String(m.id)));
+        const existingRowsById = new Map();
+        const optDomRows = [];
+        for (const r of els.messagesList.querySelectorAll(":scope > .msg-row[data-msg-id]")) {
+          const rid = String((r.dataset && r.dataset.msgId) || "");
+          if (!rid) continue;
+          if (!existingRowsById.has(rid)) existingRowsById.set(rid, r);
+          if (rid.startsWith("__opt_")) optDomRows.push(r);
         }
+        const consumedOptRows = new Set();
+
+        for (const m of visibleSlice) {
+          const mid = String(m.id);
+          const old = previousById.get(mid);
+          const row = existingRowsById.get(mid) || null;
+          if (!row) {
+            let matchedOptRow = null;
+            if (m.role === "user" && !m._optimistic && optDomRows.length > 0) {
+              const srvClientId =
+                m.usage && typeof m.usage === "object"
+                  ? String(m.usage.client_msg_id || "").trim()
+                  : "";
+              const srvNorm = normalizeMessageTextForDedup(m.content);
+              if (srvClientId) {
+                matchedOptRow =
+                  optDomRows.find((r) => {
+                    if (consumedOptRows.has(r)) return false;
+                    const rCid = String((r.dataset && r.dataset.clientMsgId) || "").trim();
+                    if (rCid && rCid === srvClientId) return true;
+                    const pm = previousById.get(String((r.dataset && r.dataset.msgId) || ""));
+                    const pmCid =
+                      pm && pm.usage && typeof pm.usage === "object"
+                        ? String(pm.usage.client_msg_id || "").trim()
+                        : "";
+                    return Boolean(pmCid && pmCid === srvClientId);
+                  }) || null;
+              }
+              if (!matchedOptRow) {
+                matchedOptRow =
+                  optDomRows.find((r) => {
+                    if (consumedOptRows.has(r)) return false;
+                    const pm = previousById.get(String((r.dataset && r.dataset.msgId) || ""));
+                    if (pm && pm.role === "user") {
+                      return normalizeMessageTextForDedup(pm.content) === srvNorm;
+                    }
+                    return false;
+                  }) || null;
+              }
+            }
+            if (matchedOptRow) {
+              consumedOptRows.add(matchedOptRow);
+              const nextRow = buildMessageDomPreservingOpenEnvelope(m, matchedOptRow);
+              matchedOptRow.replaceWith(nextRow);
+              existingRowsById.set(mid, nextRow);
+            } else {
+              const built = buildMessageDom(m);
+              els.messagesList.appendChild(built);
+              existingRowsById.set(mid, built);
+            }
+          } else if (!old || computeMessageItemSig(old) !== computeMessageItemSig(m)) {
+            const nextRow = buildMessageDomPreservingOpenEnvelope(m, row);
+            row.replaceWith(nextRow);
+            existingRowsById.set(mid, nextRow);
+          }
+        }
+
+        const currentDomRows = Array.from(
+          els.messagesList.querySelectorAll(":scope > .msg-row[data-msg-id]")
+        );
+        const keptById = new Map();
+        for (const r of currentDomRows) {
+          const rid = String((r.dataset && r.dataset.msgId) || "");
+          if (!visibleIdSet.has(rid) || keptById.has(rid)) {
+            r.remove();
+          } else {
+            keptById.set(rid, r);
+          }
+        }
+        let expectedNextSibling = null;
+        for (let i = visibleSlice.length - 1; i >= 0; i--) {
+          const r = keptById.get(String(visibleSlice[i].id));
+          if (!r) continue;
+          if (expectedNextSibling && r.nextSibling !== expectedNextSibling) {
+            if (typeof els.messagesList.insertBefore === "function") {
+              els.messagesList.insertBefore(r, expectedNextSibling);
+            }
+          }
+          expectedNextSibling = r;
+        }
+
+        els.welcomeState.classList.add("hidden");
         state.renderedStartIdx = nextStart;
         updateOlderHistoryFoldBar();
         syncMessageDateDividers(els.messagesList);
@@ -20835,6 +22298,7 @@
     const prevSig = computeMessagesSignature(prevArr, prevChat);
     const nextSig = computeMessagesSignature(nextArr, nextChat);
     const hasTruncatedSnap = prevArr.some((m) => m && m._snapTruncated);
+    const hasOptimisticPrev = prevArr.some((m) => m && m._optimistic);
     const hasSkeleton = Boolean(
       els.messagesList && els.messagesList.querySelector(".chat-loading-skeleton")
     );
@@ -20842,6 +22306,7 @@
     if (
       !hasSkeleton &&
       !hasTruncatedSnap &&
+      !hasOptimisticPrev &&
       !activePrependJob &&
       prevSig === nextSig &&
       domRowCount === nextArr.length - (state.renderedStartIdx || 0)
@@ -20860,21 +22325,22 @@
       prevArr.length > 0 &&
       domRowCount === prevArr.length - (state.renderedStartIdx || 0)
     ) {
-      const hasTrailingOpt = Boolean(prevArr[prevArr.length - 1]._optimistic);
-      const nonOptCount = hasTrailingOpt ? prevArr.length - 1 : prevArr.length;
+      const prevOptMsgs = prevArr.filter((m) => m && m._optimistic);
+      const prevNonOpt = prevArr.filter((m) => m && !m._optimistic);
+      const nonOptCount = prevNonOpt.length;
 
-      if (nonOptCount === 0 && hasTrailingOpt) {
+      if (nonOptCount === 0 && prevOptMsgs.length > 0) {
         renderMessages(true);
         return;
       }
 
       const anchorIdx = nextArr.findIndex(
-        (nm) => String(nm.id) === String(prevArr[0].id)
+        (nm) => String(nm.id) === String(prevNonOpt[0].id)
       );
       if (anchorIdx >= 0 && anchorIdx + nonOptCount <= nextArr.length) {
         let idsAligned = true;
         for (let j = 0; j < nonOptCount; j++) {
-          if (String(prevArr[j].id) !== String(nextArr[anchorIdx + j].id)) {
+          if (String(prevNonOpt[j].id) !== String(nextArr[anchorIdx + j].id)) {
             idsAligned = false;
             break;
           }
@@ -20883,7 +22349,7 @@
         if (idsAligned) {
           const changedIndices = [];
           for (let j = 0; j < nonOptCount; j++) {
-            const pm = prevArr[j];
+            const pm = prevNonOpt[j];
             const nm = nextArr[anchorIdx + j];
             if (
               pm._snapTruncated ||
@@ -20895,12 +22361,20 @@
 
           if (changedIndices.length <= 6) {
             els.welcomeState.classList.add("hidden");
-            if (hasTrailingOpt) {
-              const optId = prevArr[prevArr.length - 1].id;
-              const optEl = els.messagesList.querySelector(
-                `[data-msg-id="${CSS.escape(String(optId))}"]`
-              );
-              if (optEl) optEl.remove();
+            const nextIdSet = new Set(nextArr.map((m) => String(m.id)));
+            for (const optM of prevOptMsgs) {
+              if (!nextIdSet.has(String(optM.id))) {
+                const optEl = els.messagesList.querySelector(
+                  `[data-msg-id="${CSS.escape(String(optM.id))}"]`
+                );
+                if (optEl) optEl.remove();
+              }
+            }
+            for (const r of els.messagesList.querySelectorAll(":scope > .msg-row[data-msg-id]")) {
+              const rid = String((r.dataset && r.dataset.msgId) || "");
+              if (rid.startsWith("__opt_") && !nextIdSet.has(rid)) {
+                r.remove();
+              }
             }
 
             for (const j of changedIndices) {
@@ -20911,7 +22385,7 @@
                 const row = els.messagesList.querySelector(
                   `[data-msg-id="${CSS.escape(String(nm.id))}"]`
                 );
-                if (row) row.replaceWith(buildMessageDom(nm));
+                if (row) row.replaceWith(buildMessageDomPreservingOpenEnvelope(nm, row));
               }
             }
 
@@ -20956,6 +22430,7 @@
     }
     exitMessageSelectMode();
     closeForwardTargetPopover();
+    closeChatAgentsPopover();
     hideMsgSelectionToolbar();
     if (!opts.skipSaveDraft) saveCurrentComposerDraft();
     stashActiveChatView();
@@ -21199,6 +22674,7 @@
       }
       exitMessageSelectMode();
       closeForwardTargetPopover();
+      closeChatAgentsPopover();
       hideMsgSelectionToolbar();
       state.composerQueueExpanded = false;
       state.composerQueueUserToggled = false;
@@ -21443,7 +22919,13 @@
       renderSidebarSafe("current");
     }
 
-    state.openingChatBuffer = { chatId, reqSeq, events: [] };
+    const carriedOpeningEvents =
+      state.openingChatBuffer &&
+      String(state.openingChatBuffer.chatId) === String(chatId) &&
+      Array.isArray(state.openingChatBuffer.events)
+        ? state.openingChatBuffer.events.slice()
+        : [];
+    state.openingChatBuffer = { chatId, reqSeq, events: carriedOpeningEvents };
 
     try {
       const data = await apiFetch(`/api/chats/${encodeURIComponent(chatId)}?include_thinking=false`);
@@ -21566,6 +23048,7 @@
         refreshVisibleMessageHqReturnChips();
         syncActiveChatHeaderStatus();
         renderContextMeter();
+        updateScrollMsgStartBtnState();
       } else {
         renderMessages(false);
         refreshVisibleMessageHandoffChips();
@@ -21959,7 +23442,15 @@
     }
 
     if (els.modelSelect) {
-      els.modelSelect.value = pickValidModelOptionId(chat.model);
+      const nextChatModel = pickValidModelOptionId(chat.model);
+      if (isOpenRouterModelId(nextChatModel)) {
+        ensureModelSelectHasOption(nextChatModel);
+        const parsedOr = parseOpenRouterModelId(nextChatModel);
+        if (state.openrouter && parsedOr.effort) {
+          state.openrouter.preferredEffort = parsedOr.effort;
+        }
+      }
+      els.modelSelect.value = nextChatModel;
       syncModelPickerUI();
     }
 
@@ -22017,6 +23508,7 @@
     if (!convMeta || !convMeta.conversation_id) return;
     exitMessageSelectMode();
     closeForwardTargetPopover();
+    closeChatAgentsPopover();
     hideMsgSelectionToolbar();
     if (!convMeta.forceReadonly) {
       const alreadyImported = findImportedChatForDesktopId(convMeta.conversation_id);
@@ -22579,6 +24071,7 @@
       // Re-opened a chat in the middle of a live answer: keep its beginning in front of the eyes.
       beginTurnScroll(last.id);
       followTurnReadingPosition();
+      updateScrollBottomBtnState();
       return;
     }
     enterFollowTailScroll();
@@ -22683,6 +24176,10 @@
       scrollGuard.lockedAtAnswerStart = false;
       scrollGuard.maxAutoScrollTopInTurn = 0;
       if (els.scrollBottomBtn) els.scrollBottomBtn.classList.add("hidden");
+      if (els.scrollMsgStartBtn) {
+        els.scrollMsgStartBtn.classList.add("hidden");
+        els.scrollMsgStartBtn.classList.remove("is-stacked-above-bottom");
+      }
       stopLiveAssistantElapsedTimer();
       refreshChatOutline();
       return;
@@ -24348,10 +25845,11 @@
     const u = msg && msg.usage && typeof msg.usage === "object" ? msg.usage : null;
     const totalNum = u && Number(u.total_tokens) > 0 ? Number(u.total_tokens) : 0;
     const durMs = u && Number(u.duration_ms) > 0 ? Number(u.duration_ms) : 0;
+    const costUsd = u && Number(u.cost_usd) > 0 ? Number(u.cost_usd) : 0;
     const durFull = durMs > 0 ? formatTurnDuration(durMs, { compact: false }) : "";
     const durShort = durMs > 0 ? formatTurnDuration(durMs, { compact: true }) : "";
     let usageTokens = "";
-    if (totalNum > 0 || durFull) {
+    if (totalNum > 0 || durFull || costUsd > 0) {
       const partsHtml = [];
       const tipHeadParts = [];
       if (durFull) {
@@ -24383,14 +25881,27 @@
         );
         const tipParts = [];
         if (u.input_tokens) tipParts.push(`Вход: ${Number(u.input_tokens).toLocaleString("ru-RU")}`);
-        if (u.thinking_tokens) tipParts.push(`Мысли: ${Number(u.thinking_tokens).toLocaleString("ru-RU")}`);
+        if (u.thinking_tokens || u.reasoning_tokens) {
+          tipParts.push(`Мысли: ${Number(u.thinking_tokens || u.reasoning_tokens).toLocaleString("ru-RU")}`);
+        }
         if (u.output_tokens) tipParts.push(`Выход: ${Number(u.output_tokens).toLocaleString("ru-RU")}`);
-        if (u.cache_read_tokens) tipParts.push(`Кэш: ${Number(u.cache_read_tokens).toLocaleString("ru-RU")}`);
+        if (u.cache_read_tokens || u.cached_tokens) {
+          tipParts.push(`Кэш: ${Number(u.cache_read_tokens || u.cached_tokens).toLocaleString("ru-RU")}`);
+        }
         tipHeadParts.push(
           tipParts.length
             ? `${fullTokText} · ${tipParts.join(" · ")} (нажмите для сводки квот)`
             : fullTokText
         );
+      }
+      if (costUsd > 0) {
+        if (durFull || totalNum > 0) {
+          partsHtml.push(`<span class="usage-sep" aria-hidden="true"> · </span>`);
+        }
+        const costStr = formatUsdExact(costUsd);
+        partsHtml.push(`<span class="usage-cost">${escapeHtml(costStr)}</span>`);
+        const provNote = u && u.provider_name ? ` (${u.provider_name})` : "";
+        tipHeadParts.push(`Стоимость хода OpenRouter: ${costStr}${provNote}`);
       }
       const tipAttr = tipHeadParts.join(" · ");
       const quotaAttrs = totalNum > 0 ? ` data-open-quotas="1" style="cursor:pointer"` : "";
@@ -24430,40 +25941,66 @@
         (state.activeChat.access_mode === "full_access" ||
           state.activeChat.access_mode === "write_files")
     );
-    const hqTarget =
-      isExecProjectTab && msg.status !== "streaming" && hasBody
-        ? findTargetHqChatForReturn(state.activeChat)
-        : null;
-    const hqReturns =
-      msg.status !== "streaming" && hasBody ? getEffectiveMessageHqReturns(msg) : [];
     const isStagedHq =
       isExecProjectTab &&
       msg.status !== "streaming" &&
       hasBody &&
       Boolean(state.activeChatId && isMessageStagedInHqDraft(state.activeChatId, msg.id));
+    const stagedHqTarget =
+      isStagedHq && state.activeChatId
+        ? findStagedHqDraftTargetChat(state.activeChatId, msg.id)
+        : null;
+    const hqTarget =
+      isExecProjectTab && msg.status !== "streaming" && hasBody
+        ? stagedHqTarget || findTargetHqChatForReturn(state.activeChat, msg, state.messages)
+        : null;
+    const hqReturns =
+      msg.status !== "streaming" && hasBody ? getEffectiveMessageHqReturns(msg) : [];
+    const targetTitle = String((hqTarget && hqTarget.title) || "Штаб").trim() || "Штаб";
+    const isClassicHqTarget = /штаб/i.test(targetTitle);
     let returnBtnExtraCls = "";
-    let returnBtnLabel = "↩ В Штаб";
-    let returnBtnTitle =
-      "Прикрепить отчёт для отправки в Штаб (Shift+клик — отправить в Штаб сразу в 1 клик)";
+    let returnBtnLabel = isClassicHqTarget ? "↩ В Штаб" : "↩ Автору ТЗ";
+    let returnBtnTitle = `Прикрепить отчёт во вкладку «${targetTitle}» (Shift+клик — отправить сразу в 1 клик)`;
     if (hqReturns.length > 0) {
+      const lastReturn = hqReturns[hqReturns.length - 1];
+      const sentChat =
+        lastReturn && lastReturn.target_chat_id
+          ? findChatObjectAnywhere(lastReturn.target_chat_id)
+          : null;
+      const sentTitle =
+        String(
+          (sentChat && sentChat.title) ||
+            (lastReturn && lastReturn.target_title) ||
+            targetTitle
+        ).trim() || targetTitle;
+      const sentIsClassicHq = /штаб/i.test(sentTitle);
       returnBtnExtraCls = " is-sent-to-hq";
-      returnBtnLabel = hqReturns.length > 1 ? `✓ В Штабе · ${hqReturns.length}` : "✓ В Штабе";
+      if (sentIsClassicHq) {
+        returnBtnLabel = hqReturns.length > 1 ? `✓ В Штабе · ${hqReturns.length}` : "✓ В Штабе";
+      } else {
+        returnBtnLabel =
+          hqReturns.length > 1 ? `✓ Отправлено · ${hqReturns.length}` : "✓ Отправлено";
+      }
       returnBtnTitle =
-        "Отчёт уже отправлен в Штаб — нажмите, чтобы прикрепить повторно (Shift+клик — отправить сразу)";
+        sentTitle === targetTitle
+          ? `Отчёт уже отправлен во вкладку «${targetTitle}» — нажмите, чтобы прикрепить повторно (Shift+клик — отправить сразу)`
+          : `Отчёт уже отправлен во вкладку «${sentTitle}» — нажмите, чтобы прикрепить повторно во вкладку «${targetTitle}» (Shift+клик — отправить сразу)`;
     } else if (isStagedHq) {
       returnBtnExtraCls = " is-staged-to-hq";
-      returnBtnLabel = "↪ Черновик в Штабе";
-      returnBtnTitle =
-        "Отчёт прикреплён в поле ввода Штаба и ждёт отправки — нажмите для перехода";
+      returnBtnLabel = isClassicHqTarget ? "↪ Черновик в Штабе" : "↪ Черновик у автора";
+      returnBtnTitle = `Отчёт прикреплён в поле ввода вкладки «${targetTitle}» и ждёт отправки — нажмите для перехода`;
     }
     const canArchiveWithReturn = Boolean(
       hqTarget &&
         state.activeChat &&
         !state.activeChat.is_archived &&
+        !state.activeChat.pinned &&
         String(hqTarget.id) !== String(state.activeChat.id)
     );
+    const returnArchiveTitle = `Отчёт во вкладку «${targetTitle}» + закрыть эту ветку в архив (Shift+клик — отправить сразу и убрать ветку в архив)`;
+    const returnArchiveAria = `Отчёт во вкладку «${targetTitle}» и убрать ветку в архив`;
     const returnArchiveCompanionHtml = canArchiveWithReturn
-      ? `<button type="button" class="msg-action-btn msg-return-archive-btn" data-return-to-hq="${msg.id}" data-return-archive-source="1" title="Отчёт в Штаб + закрыть эту ветку в архив (Shift+клик — отправить в Штаб сразу и убрать ветку в архив)" aria-label="Отчёт в Штаб и убрать ветку в архив"><span>↩+🗄</span></button>`
+      ? `<button type="button" class="msg-action-btn msg-return-archive-btn" data-return-to-hq="${msg.id}" data-return-archive-source="1" title="${escapeHtml(returnArchiveTitle)}" aria-label="${escapeHtml(returnArchiveAria)}"><span>↩+🗄</span></button>`
       : "";
     const returnToHqBtnHtml = hqTarget
       ? canArchiveWithReturn
@@ -24533,8 +26070,9 @@
     const alreadyHasCancelNote =
       rawContentStr.includes("Генерация прервана при перезапуске сервера") ||
       rawContentStr.includes("Генерация остановлена");
+    const interruptedByVoice = Boolean(msg && msg.usage && msg.usage.interrupted_by_voice);
     const cancelledNote =
-      msg.status === "cancelled" && !alreadyHasCancelNote
+      msg.status === "cancelled" && !alreadyHasCancelNote && !interruptedByVoice
         ? `<p><em>Генерация остановлена пользователем.</em></p>`
         : "";
     const procCardsHtml = buildMessageProcessCardsHtml(msg);
@@ -24560,8 +26098,25 @@
         ? precomputedRawContent
         : normalizeAssistantMessageContent(msg);
     if (slot === "header") {
-      const html = buildAssistantHeaderInnerHtml(msg, raw);
-      return { sig: `h${hashAssistantSlotString(html)}`, html: () => html };
+      const hasBody = Boolean(raw.trim());
+      const u = msg && msg.usage && typeof msg.usage === "object" ? msg.usage : null;
+      const isStream = msg.status === "streaming";
+      const headerSigRaw = [
+        String(msg.id ?? ""),
+        String(msg.model || ""),
+        String(msg.status || ""),
+        String(msg.author_name || ""),
+        String(msg.created_at || ""),
+        msg.bookmarked ? "1" : "0",
+        state.viewingDesktopConv ? "1" : "0",
+        hasBody ? "1" : "0",
+        isStream ? String(Number(msg.gen_started_at_ms) || 0) : "",
+        isStream ? String(Number(u && u.duration_ms) || 0) : "",
+      ].join("|");
+      return {
+        sig: `h${hashAssistantSlotString(headerSigRaw)}`,
+        html: () => buildAssistantHeaderInnerHtml(msg, raw),
+      };
     }
     if (slot === "thinking") {
       const thinkingText = msg.thinking ? String(msg.thinking) : "";
@@ -24584,8 +26139,72 @@
         html: () => buildAssistantBodyInnerHtml(msg, raw),
       };
     }
-    const html = buildAssistantFooterInnerHtml(msg, raw);
-    return { sig: `f${hashAssistantSlotString(html)}`, html: () => html };
+    if (msg.status === "streaming") {
+      return {
+        sig: "fstreaming",
+        html: () => buildAssistantFooterInnerHtml(msg, raw),
+      };
+    }
+    const hasBody = Boolean(raw.trim());
+    const u = msg && msg.usage && typeof msg.usage === "object" ? msg.usage : null;
+    const ac = state.activeChat;
+    const cu = state.currentUser;
+    const handoffs = hasBody ? getEffectiveMessageHandoffs(msg) : [];
+    const handoffsSig = handoffs.length
+      ? handoffs
+          .map((h) => {
+            const tid = String((h && h.target_chat_id) || "");
+            const liveC = tid && !state.deletedChatIds.has(tid) ? findChatObjectAnywhere(tid) : null;
+            return `${tid}:${h.send_count || 1}:${h.sent_at || ""}:${state.deletedChatIds.has(tid) ? "D" : ""}:${isChatGenerating(tid) || (liveC && liveC.is_generating) ? 1 : 0}:${state.compactingChats.has(tid) || (liveC && liveC.is_compacting) ? 1 : 0}:${getChatQueueCount(tid)}:${resolveHandoffTargetOutcome(tid, liveC) || ""}:${(liveC && liveC.title) || h.target_title || ""}`;
+          })
+          .join(",")
+      : "";
+    const hqReturns = hasBody ? getEffectiveMessageHqReturns(msg) : [];
+    const hqRetSig = hqReturns.length
+      ? hqReturns
+          .map((r) => `${(r && r.target_chat_id) || ""}:${(r && r.target_title) || ""}:${(r && r.return_uid) || ""}`)
+          .join(",")
+      : "";
+    const isExecTab = Boolean(
+      ac &&
+        ac.kind === "project" &&
+        !state.viewingDesktopConv &&
+        (ac.access_mode === "full_access" || ac.access_mode === "write_files")
+    );
+    const isStagedHq = Boolean(
+      isExecTab && hasBody && state.activeChatId && isMessageStagedInHqDraft(state.activeChatId, msg.id)
+    );
+    const hqTarget = isExecTab && hasBody
+      ? (isStagedHq && state.activeChatId ? findStagedHqDraftTargetChat(state.activeChatId, msg.id) : null) ||
+        findTargetHqChatForReturn(ac, msg, state.messages)
+      : null;
+    const isPinnedMem = Boolean(
+      msg._pinnedToProjMemory ||
+        (state.activeChatId && state.pinnedMemoryMsgIds.has(`${state.activeChatId}:${msg.id}`)) ||
+        state.pinnedMemoryMsgIds.has(String(msg.id))
+    );
+    const resumable = isResumableAssistantMessage(msg);
+    const footerSigRaw = [
+      String(msg.id ?? ""),
+      String(msg.status || ""),
+      hasBody ? "1" : "0",
+      state.viewingDesktopConv ? "1" : "0",
+      ac ? `${ac.id}|${ac.kind}|${ac.access_mode}|${ac.is_archived ? 1 : 0}|${ac.pinned ? 1 : 0}` : "",
+      cu ? `${cu.role || ""}|${cu.max_access_mode || ""}` : "",
+      u
+        ? `${u.total_tokens || 0}:${u.input_tokens || 0}:${u.output_tokens || 0}:${u.thinking_tokens || u.reasoning_tokens || 0}:${u.cache_read_tokens || u.cached_tokens || 0}:${u.duration_ms || 0}:${u.last_run_duration_ms || 0}:${u.proc_runs || 0}:${u.cost_usd || 0}:${u.provider_name || ""}`
+        : "",
+      resumable ? `R${Array.isArray(msg.tool_calls) ? msg.tool_calls.length : 0}` : "",
+      isPinnedMem ? "P" : "",
+      isStagedHq ? "S" : "",
+      hqTarget ? `${hqTarget.id}:${hqTarget.title || ""}` : "",
+      handoffsSig,
+      hqRetSig,
+    ].join("|");
+    return {
+      sig: `f${hashAssistantSlotString(footerSigRaw)}`,
+      html: () => buildAssistantFooterInnerHtml(msg, raw),
+    };
   }
 
   function wrapAssistantSlotHtml(slot, sig, inner) {
@@ -24646,6 +26265,13 @@
     const row = document.createElement("div");
     row.className = `msg-row ${msg.role}`;
     row.dataset.msgId = String(msg.id);
+    const clientMsgIdVal =
+      msg && msg.usage && typeof msg.usage === "object"
+        ? String(msg.usage.client_msg_id || "").trim()
+        : "";
+    if (clientMsgIdVal) {
+      row.dataset.clientMsgId = clientMsgIdVal;
+    }
 
     if (msg.role === "system" || msg.status === "compacted") {
       row.className = "msg-row system";
@@ -25079,7 +26705,10 @@
   function updateScrollBottomBtnState() {
     const c = els.messagesContainer;
     const btn = els.scrollBottomBtn;
-    if (!c || !btn) return;
+    if (!c || !btn) {
+      updateScrollMsgStartBtnState();
+      return;
+    }
     const distFromBottom = c.scrollHeight - c.scrollTop - c.clientHeight;
     const mobile =
       isMobileViewport() ||
@@ -25092,6 +26721,206 @@
     btn.title = streamingBelow
       ? "Идёт генерация ниже — перейти в конец"
       : "Вниз к последнему сообщению";
+    updateScrollMsgStartBtnState();
+  }
+
+  function resolveMsgStartJumpTarget() {
+    const c = els.messagesContainer;
+    const list = els.messagesList;
+    if (!c || !list) return null;
+    if (els.welcomeState && !els.welcomeState.classList.contains("hidden")) return null;
+    if (!Array.isArray(state.messages) || state.messages.length === 0) return null;
+    if (
+      typeof list.querySelectorAll !== "function" ||
+      typeof c.getBoundingClientRect !== "function"
+    ) {
+      return null;
+    }
+
+    const assistantRows = Array.from(
+      list.querySelectorAll(".msg-row.assistant[data-msg-id]")
+    );
+    if (assistantRows.length === 0) return null;
+
+    const cRect = c.getBoundingClientRect();
+    if (!cRect || typeof cRect.top !== "number" || !(c.clientHeight > 0)) return null;
+    const probeY = cRect.top + Math.min(96, Math.round(c.clientHeight * 0.28));
+
+    let targetRow = null;
+    // 1) Row crossing probeY whose body is still meaningfully inside the viewport.
+    for (let i = assistantRows.length - 1; i >= 0; i--) {
+      const row = assistantRows[i];
+      if (!row || typeof row.getBoundingClientRect !== "function") continue;
+      const r = row.getBoundingClientRect();
+      if (r.top < probeY && r.bottom > cRect.top + 28) {
+        targetRow = row;
+        break;
+      }
+    }
+
+    // 2) Fallback when probeY falls in a gap/footer beneath a long assistant answer.
+    if (!targetRow) {
+      let lastAbove = null;
+      let lastAboveRect = null;
+      for (let i = assistantRows.length - 1; i >= 0; i--) {
+        const row = assistantRows[i];
+        if (!row || typeof row.getBoundingClientRect !== "function") continue;
+        const r = row.getBoundingClientRect();
+        if (r.top < probeY) {
+          lastAbove = row;
+          lastAboveRect = r;
+          break;
+        }
+      }
+      if (lastAbove && lastAboveRect) {
+        const isLastAssistant = lastAbove === assistantRows[assistantRows.length - 1];
+        if (lastAboveRect.bottom >= cRect.top + 24) {
+          targetRow = lastAbove;
+        } else if (isLastAssistant) {
+          let hasUserVisibleBelow = false;
+          let sib = lastAbove.nextElementSibling;
+          while (sib) {
+            if (
+              sib.classList &&
+              sib.classList.contains("msg-row") &&
+              sib.classList.contains("user") &&
+              typeof sib.getBoundingClientRect === "function"
+            ) {
+              const ur = sib.getBoundingClientRect();
+              if (ur.top < cRect.bottom) {
+                hasUserVisibleBelow = true;
+                break;
+              }
+            }
+            sib = sib.nextElementSibling;
+          }
+          if (!hasUserVisibleBelow) {
+            targetRow = lastAbove;
+          }
+        }
+      }
+    }
+
+    if (!targetRow) return null;
+
+    const card =
+      (typeof targetRow.querySelector === "function" &&
+        targetRow.querySelector(".assistant-card")) ||
+      targetRow;
+    if (!card || typeof card.getBoundingClientRect !== "function") return null;
+    const cardRect = card.getBoundingClientRect();
+    const minCardHeight = Math.min(200, Math.round(c.clientHeight * 0.42));
+    if (cardRect.height < minCardHeight) return null;
+
+    const msgId = String((targetRow.dataset && targetRow.dataset.msgId) || "");
+    const msgObj = msgId ? findMsg(msgId) : null;
+    const hasAnswerText = Boolean(
+      msgObj && stripTaskProfileFromText(String(msgObj.content || "")).trim().length > 0
+    );
+
+    let anchorEl = card;
+    if (hasAnswerText && typeof card.querySelector === "function") {
+      const openSpoiler = card.querySelector(
+        "details.thinking-box[open], details.tools-spoiler[open]"
+      );
+      const bodySlot = openSpoiler ? card.querySelector(".assistant-body-slot") : null;
+      if (bodySlot && typeof bodySlot.getBoundingClientRect === "function") {
+        const bodyRect = bodySlot.getBoundingClientRect();
+        if (bodyRect.height > 8) {
+          anchorEl = bodySlot;
+        }
+      }
+    }
+
+    const anchorRect = anchorEl === card ? cardRect : anchorEl.getBoundingClientRect();
+    const targetTop = Math.max(
+      0,
+      Math.round(anchorRect.top - cRect.top + c.scrollTop - ANSWER_READ_TOP_OFFSET)
+    );
+    const isStreamingMsg = Boolean(
+      isActiveViewGenerating() && targetRow === assistantRows[assistantRows.length - 1]
+    );
+
+    return {
+      row: targetRow,
+      card,
+      anchorEl,
+      msgId,
+      targetTop,
+      isStreamingMsg,
+    };
+  }
+
+  function updateScrollMsgStartBtnState() {
+    const btn = els.scrollMsgStartBtn;
+    const c = els.messagesContainer;
+    if (!btn) return;
+    if (!c) {
+      btn.classList.add("hidden");
+      btn.classList.remove("is-stacked-above-bottom");
+      return;
+    }
+    const target = resolveMsgStartJumpTarget();
+    const mobile =
+      isMobileViewport() ||
+      (typeof window !== "undefined" && Number(window.innerWidth || 1024) <= 860);
+    const thresholdPx = mobile ? 76 : 72;
+    const show = Boolean(target && c.scrollTop - target.targetTop >= thresholdPx);
+    btn.classList.toggle("hidden", !show);
+    const bottomBtnVisible = Boolean(
+      els.scrollBottomBtn && !els.scrollBottomBtn.classList.contains("hidden")
+    );
+    btn.classList.toggle("is-stacked-above-bottom", bottomBtnVisible);
+    const label =
+      show && target && target.isStreamingMsg
+        ? "В начало генерируемого ответа"
+        : "В начало текущего ответа";
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+  }
+
+  function jumpToCurrentMessageStart() {
+    const c = els.messagesContainer;
+    const target = resolveMsgStartJumpTarget();
+    if (!c || !target) {
+      if (els.scrollMsgStartBtn) {
+        els.scrollMsgStartBtn.classList.add("hidden");
+        els.scrollMsgStartBtn.classList.remove("is-stacked-above-bottom");
+      }
+      return;
+    }
+
+    const distance = Math.max(0, c.scrollTop - target.targetTop);
+    if (target.isStreamingMsg) {
+      scrollGuard.mode = "follow_answer_start";
+      scrollGuard.anchorMsgId = String(target.msgId);
+      scrollGuard.lockedAtAnswerStart = true;
+      scrollGuard.userIntentPauseUntil = 0;
+      state.autoScroll = false;
+    } else {
+      enterUserFreeScroll();
+      scrollGuard.userIntentPauseUntil = 0;
+    }
+
+    const prefersReduced = Boolean(
+      typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    );
+    const smoothMaxDistance = Math.max(900, Math.round(c.clientHeight * 2.5));
+
+    if (!prefersReduced && distance <= smoothMaxDistance && typeof c.scrollTo === "function") {
+      scrollGuard.programmaticUntil = nowMs() + 550;
+      c.scrollTo({
+        top: target.targetTop,
+        behavior: "smooth",
+      });
+    } else {
+      setProgrammaticScrollTop(target.targetTop);
+      updateScrollBottomBtnState();
+    }
+
+    applyOutlineTargetFlash(target.card);
   }
 
   function syncMessagesStreamingClass() {
@@ -25297,6 +27126,7 @@
         els.scrollBottomBtn.classList.add("hidden");
         els.scrollBottomBtn.classList.remove("is-streaming-below");
       }
+      updateScrollMsgStartBtnState();
       return;
     }
     scrollGuard.programmaticUntil = nowMs() + 550;
@@ -25312,6 +27142,7 @@
     if (scrollGuard.mode === "user_free") return;
     if (scrollGuard.mode === "follow_answer_start") {
       followTurnReadingPosition();
+      updateScrollMsgStartBtnState();
       return;
     }
     scrollToBottom(true, { preservePause: true });
@@ -25322,6 +27153,7 @@
     if (!state.autoScroll) return;
     if (scrollGuard.mode === "follow_answer_start") {
       followTurnReadingPosition();
+      updateScrollMsgStartBtnState();
       return;
     }
     scrollToBottom(true);
@@ -26903,9 +28735,66 @@
     return out;
   }
 
+  function computeLightOutlineEligibility(messages) {
+    const arr = Array.isArray(messages) ? messages : [];
+    let turnsCount = 0;
+    let bookmarkCount = 0;
+    let totalMsgBookmarks = 0;
+    let curTurnHasBookmark = false;
+    let inTurn = false;
+    for (let i = 0; i < arr.length; i++) {
+      const m = arr[i];
+      if (!m) continue;
+      if (m.bookmarked) totalMsgBookmarks += 1;
+      if (m.role === "system" || m.status === "compacted") {
+        if (inTurn && curTurnHasBookmark) bookmarkCount += 1;
+        inTurn = false;
+        curTurnHasBookmark = false;
+        continue;
+      }
+      if (m.role === "user") {
+        if (inTurn && curTurnHasBookmark) bookmarkCount += 1;
+        turnsCount += 1;
+        inTurn = true;
+        curTurnHasBookmark = Boolean(m.bookmarked);
+      } else if (m.role === "assistant") {
+        if (!inTurn) {
+          turnsCount += 1;
+          inTurn = true;
+          curTurnHasBookmark = false;
+        }
+        if (m.bookmarked) curTurnHasBookmark = true;
+      }
+    }
+    if (inTurn && curTurnHasBookmark) bookmarkCount += 1;
+    return {
+      turnsCount,
+      bookmarkCount,
+      totalMsgBookmarks,
+      eligible: arr.length > 0 && (turnsCount >= 2 || totalMsgBookmarks >= 1),
+    };
+  }
+
+  function ensureOutlineModelBuilt() {
+    if (!state.outline.dirty) return false;
+    const model = buildChatOutlineModel(state.messages);
+    state.outline.items = model.items;
+    state.outline.turns = model.turns;
+    state.outline.msgIdToTurnNum = model.msgIdToTurnNum;
+    state.outline.bookmarkCount = model.bookmarkCount;
+    state.outline.totalMsgBookmarks = model.totalMsgBookmarks;
+    state.outline.eligible = model.eligible;
+    state.outline.lightTurnCount = model.turns.length;
+    state.outline.dirty = false;
+    return true;
+  }
+
   function renderChatOutlineMetaPill() {
     if (!els.chatMetaOutlineBtn) return;
-    if (!state.outline.eligible || !state.outline.turns.length) {
+    const count = state.outline.dirty
+      ? Number(state.outline.lightTurnCount || 0)
+      : state.outline.turns.length;
+    if (!state.outline.eligible || !count) {
       els.chatMetaOutlineBtn.classList.add("hidden");
       if (els.chatMetaDotOutline) els.chatMetaDotOutline.classList.add("hidden");
       els.chatMetaOutlineBtn.innerHTML = "";
@@ -26921,7 +28810,6 @@
     }
     els.chatMetaOutlineBtn.classList.remove("hidden");
 
-    const count = state.outline.turns.length;
     const bmDot =
       state.outline.bookmarkCount > 0
         ? `<span class="meta-outline-bm-dot" title="Закладок: ${state.outline.bookmarkCount}"></span>`
@@ -26975,10 +28863,38 @@
 
   function renderChatOutlineRail() {
     if (!els.chatOutlineRail) return;
-    if (!state.outline.eligible || state.outline.turns.length === 0) {
+    const effTurnsCount = state.outline.dirty
+      ? Number(state.outline.lightTurnCount || 0)
+      : state.outline.turns.length;
+    if (!state.outline.eligible || effTurnsCount === 0) {
       els.chatOutlineRail.classList.add("hidden");
       els.chatOutlineRail.classList.remove("is-condensed");
       els.chatOutlineRail.innerHTML = "";
+      return;
+    }
+
+    if (state.outline.dirty) {
+      const tickCount = Math.min(effTurnsCount, OUTLINE_RAIL_MAX_TICKS);
+      const condensed = effTurnsCount > OUTLINE_RAIL_MAX_TICKS;
+      els.chatOutlineRail.classList.remove("hidden");
+      els.chatOutlineRail.classList.toggle("is-condensed", condensed);
+      const activeNum = Math.min(Math.max(1, state.outline.activeTurnNum || 1), effTurnsCount);
+      const htmlParts = [];
+      for (let b = 0; b < tickCount; b++) {
+        const startTurn = Math.floor((b * effTurnsCount) / tickCount) + 1;
+        const endTurn = Math.max(
+          startTurn,
+          Math.floor(((b + 1) * effTurnsCount) / tickCount)
+        );
+        const isActive = activeNum >= startTurn && activeNum <= endTurn;
+        const cls = isActive ? "outline-rail-tick is-active" : "outline-rail-tick";
+        const label =
+          startTurn === endTurn ? `Ход ${startTurn}` : `Ходы ${startTurn}–${endTurn}`;
+        htmlParts.push(
+          `<button type="button" class="${cls}" data-rail-start="${startTurn}" data-rail-end="${endTurn}" data-outline-turn="${startTurn}" title="${label}" aria-label="${label}"><span class="outline-rail-bar"></span></button>`
+        );
+      }
+      els.chatOutlineRail.innerHTML = htmlParts.join("");
       return;
     }
 
@@ -27010,14 +28926,17 @@
 
   function syncMobileOutlinePillContent() {
     if (!els.mobileOutlinePill) return;
-    if (!state.outline.eligible || state.outline.turns.length === 0) {
+    const effTurnsCount = state.outline.dirty
+      ? Number(state.outline.lightTurnCount || 0)
+      : state.outline.turns.length;
+    if (!state.outline.eligible || effTurnsCount === 0) {
       els.mobileOutlinePill.classList.add("hidden");
       els.mobileOutlinePill.classList.remove("is-visible");
       return;
     }
     els.mobileOutlinePill.classList.remove("hidden");
     if (els.mobileOutlinePillText) {
-      els.mobileOutlinePillText.textContent = `${state.outline.activeTurnNum} / ${state.outline.turns.length}`;
+      els.mobileOutlinePillText.textContent = `${state.outline.activeTurnNum} / ${effTurnsCount}`;
     }
     if (els.mobileOutlineBookmarkDot) {
       els.mobileOutlineBookmarkDot.classList.toggle(
@@ -27798,6 +29717,7 @@
   }
 
   function openChatOutline(opts = {}) {
+    ensureOutlineModelBuilt();
     if (!state.outline.eligible) return;
     clearTimeout(state.outline.hoverCloseTimer);
     state.outline.hoverCloseTimer = null;
@@ -27861,6 +29781,7 @@
   }
 
   function toggleChatOutline(opts = {}) {
+    ensureOutlineModelBuilt();
     if (!state.outline.eligible) return;
     if (state.outline.isOpen) {
       if (isEffectiveOutlinePinned()) {
@@ -27889,6 +29810,9 @@
     try {
       localStorage.setItem(OUTLINE_PINNED_KEY, state.outline.pinned ? "1" : "0");
     } catch {}
+    if (state.outline.pinned) {
+      ensureOutlineModelBuilt();
+    }
     if (state.outline.pinned && state.outline.eligible) {
       state.outline.isOpen = true;
       state.outline.manualScrollHoldUntil = 0;
@@ -28079,6 +30003,35 @@
       }
     }
 
+    syncActiveChatProcessViews();
+
+    const outlineOpenOrPinned = Boolean(
+      state.outline.isOpen || isEffectiveOutlinePinned() || opts.forceBuild
+    );
+    if (!outlineOpenOrPinned) {
+      const light = computeLightOutlineEligibility(state.messages);
+      state.outline.dirty = true;
+      state.outline.eligible = light.eligible;
+      state.outline.bookmarkCount = light.bookmarkCount;
+      state.outline.totalMsgBookmarks = light.totalMsgBookmarks;
+      state.outline.lightTurnCount = light.turnsCount;
+      if (switchedChat || !light.eligible) {
+        state.outline.items = [];
+        state.outline.turns = [];
+        state.outline.msgIdToTurnNum = new Map();
+      }
+      if (!light.eligible) {
+        hideOutlineTurnPreview();
+        state.outline.editingTurnNum = 0;
+        state.outline.isOpen = false;
+      }
+      renderChatOutlineMetaPill();
+      renderChatOutlineRail();
+      syncMobileOutlinePillContent();
+      syncOutlineOpenClasses();
+      return;
+    }
+
     const model = buildChatOutlineModel(state.messages);
     state.outline.items = model.items;
     state.outline.turns = model.turns;
@@ -28086,8 +30039,8 @@
     state.outline.bookmarkCount = model.bookmarkCount;
     state.outline.totalMsgBookmarks = model.totalMsgBookmarks;
     state.outline.eligible = model.eligible;
-
-    syncActiveChatProcessViews();
+    state.outline.lightTurnCount = model.turns.length;
+    state.outline.dirty = false;
 
     if (!model.eligible) {
       hideOutlineTurnPreview();
@@ -28775,6 +30728,7 @@
     }
     els.stopBtn.classList.toggle("hidden", !isGen);
     els.stopBtn.disabled = Boolean(!state.activeChatId && state.activeDraftSendId);
+    renderActiveAgentsBar();
     renderComposerQueueBar();
     renderContextMeter();
   }
@@ -28934,6 +30888,7 @@
     state.pendingReply = null;
     renderPendingReplyPreview();
     closeChatMentionMenu();
+    closeChatAgentsPopover();
     hideComposerModelHintBar();
     clearTypingActivityTimer();
     if (originDraftKey) {
@@ -28981,12 +30936,21 @@
     }
 
     const rawTypedText = els.promptInput.value.trim();
-    const pendingHqList = getEffectivePendingHqReturns().map(x => ({...x}));
-    const pendingHq = pendingHqList.length ? {...pendingHqList[0],
-      reportBodyText: pendingHqList.map(x => x.reportBodyText).join("\n\n===\n\n")} : null;
-    const hqReturnSourcesToSend = pendingHqList.map(x => ({
-      chat_id: String(x.sourceChatId), message_id: Number(x.sourceMsgId),
-      return_uid: String(x.returnUid || ""), review_mode: pendingHq.reviewMode || "fast"
+    const pendingHqList = getEffectivePendingHqReturns().map((x) => ({
+      ...x,
+      returnUid: ensureHqReturnUid(x.returnUid),
+    }));
+    const pendingHq = pendingHqList.length
+      ? {
+          ...pendingHqList[0],
+          reportBodyText: pendingHqList.map((x) => x.reportBodyText).join("\n\n===\n\n"),
+        }
+      : null;
+    const hqReturnSourcesToSend = pendingHqList.map((x) => ({
+      chat_id: String(x.sourceChatId),
+      message_id: Number(x.sourceMsgId),
+      return_uid: ensureHqReturnUid(x.returnUid),
+      review_mode: pendingHq.reviewMode || "fast",
     }));
     const pendingFwd = !pendingHq ? clonePendingForward(state.pendingForward) : null;
     const pendingReply =
@@ -29081,7 +31045,7 @@
           chat_id: String(expandedHqSource.sourceChatId),
           review_mode: expandedHqSource.reviewMode || "fast",
           message_id: Number(expandedHqSource.sourceMsgId),
-          return_uid: String(expandedHqSource.returnUid || ""),
+          return_uid: ensureHqReturnUid(expandedHqSource.returnUid),
         };
       }
     }
@@ -29151,7 +31115,7 @@
         }
         return rc.kind !== "project";
       })
-      .slice(0, 3)
+      .slice(0, MAX_REFERENCED_CHATS)
       .map((rc) => Object.assign({}, rc, { scope: normalizeMentionScope(rc.scope) }));
     const refChatIdsToSend = allowedRefChats.map((rc) => rc.id).filter(Boolean);
     const refChatSpecsToSend = allowedRefChats.map((rc) => ({
@@ -29165,6 +31129,7 @@
         "read_only"
       : "read_only";
     const tempSendId = ++state.draftSendSeq;
+    const clientMsgId = "cm_" + tempSendId + "_" + Math.random().toString(36).slice(2, 8);
     const uploadTrackKey = chatId || `draft:${tempSendId}`;
 
     // Clear composer, IME composition buffer & saved draft immediately
@@ -29205,6 +31170,7 @@
         const wsQueuedPayload = {
           action: "send_message",
           chat_id: chatId,
+          client_msg_id: clientMsgId,
           prompt: text,
           attachments: uploadedAttachments,
           referenced_chat_ids: refChatIdsToSend,
@@ -29257,7 +31223,7 @@
           if (pendingHq) {
             state.pendingHqReturn = pendingHqList[0] || pendingHq;
             state.pendingHqReturns = pendingHqList;
-            state.pendingReferencedChats = state.pendingReferencedChats.slice(0, 3);
+            state.pendingReferencedChats = state.pendingReferencedChats.slice(0, MAX_REFERENCED_CHATS);
           renderPendingHqReturnPreview();
           } else if (pendingFwd) {
             state.pendingForward = pendingFwd;
@@ -29280,7 +31246,7 @@
 
     beginTurnScroll(null);
 
-    const optUsage = {};
+    const optUsage = { client_msg_id: clientMsgId };
     if (allowedRefChats.length > 0) {
       optUsage.referenced_chats = allowedRefChats;
     }
@@ -29288,10 +31254,19 @@
       optUsage.handoff_meta = handoffMetaToSend;
     }
 
+    const effectiveOptContent =
+      text ||
+      (allowedRefChats.length > 0 && filesToUpload.length === 0
+        ? "Ознакомься с прикреплённым контекстом соседнего чата и продолжи задачу."
+        : "Проанализируй прикреплённые файлы.");
+    const optAuthorName = state.currentUser
+      ? String(state.currentUser.display_name || state.currentUser.username || "")
+      : "";
     const optMsg = {
       id: `__opt_${tempSendId}`,
       role: "user",
-      content: text || "Проанализируй прикреплённые файлы.",
+      content: effectiveOptContent,
+      author_name: optAuthorName,
       created_at: new Date().toISOString(),
       attachments: filesToUpload.map((f) => ({
         name: f.name,
@@ -29350,6 +31325,19 @@
         });
         state.draftPreferredAccounts = { agy: "", codex: "", claude: "" };
         chatId = created.chat.id;
+        if (state.hubAgents && Array.isArray(state.hubAgents.draftOverride)) {
+          const overrideIds = state.hubAgents.draftOverride.slice();
+          state.hubAgents.draftOverride = null;
+          try {
+            const agRes = await apiFetch(`/api/chats/${encodeURIComponent(chatId)}/agents`, {
+              method: "PATCH",
+              body: JSON.stringify({ agent_ids: overrideIds }),
+            });
+            if (agRes && agRes.chat) {
+              created.chat = Object.assign(created.chat, agRes.chat);
+            }
+          } catch {}
+        }
         state.chatDrafts.delete(`chat:${chatId}`);
         touchChatActivity(chatId, "created");
         created.chat.is_generating = true;
@@ -29419,6 +31407,7 @@
       const wsSendPayload = {
         action: "send_message",
         chat_id: chatId,
+        client_msg_id: clientMsgId,
         prompt: text,
         attachments: uploadedAttachments,
         referenced_chat_ids: refChatIdsToSend,
@@ -29499,7 +31488,7 @@
         if (pendingHq) {
           state.pendingHqReturn = pendingHqList[0] || pendingHq;
             state.pendingHqReturns = pendingHqList;
-          state.pendingReferencedChats = state.pendingReferencedChats.slice(0, 3);
+          state.pendingReferencedChats = state.pendingReferencedChats.slice(0, MAX_REFERENCED_CHATS);
           renderPendingHqReturnPreview();
         } else if (pendingFwd) {
           state.pendingForward = pendingFwd;
@@ -29804,7 +31793,34 @@
   }
 
   function findMsg(msgId) {
-    return state.messages.find((m) => String(m.id) === String(msgId));
+    const target = String(msgId);
+    const arr = state.messages;
+    for (let i = arr.length - 1; i >= 0; i--) {
+      const m = arr[i];
+      if (m && String(m.id) === target) return m;
+    }
+    return undefined;
+  }
+
+  function appendTextDeltaWithBaseLen(msg, evt) {
+    if (!msg || !evt) return;
+    const deltaStr = String(evt.delta || "");
+    if (!deltaStr) return;
+    const curContent = String(msg.content || "");
+    if (
+      typeof evt.base_len === "number" &&
+      Number.isFinite(evt.base_len) &&
+      evt.base_len >= 0 &&
+      curContent.length > evt.base_len
+    ) {
+      const overlap = curContent.length - Math.floor(evt.base_len);
+      const tail = deltaStr.slice(Math.max(0, overlap));
+      if (tail) {
+        msg.content = curContent + tail;
+      }
+      return;
+    }
+    msg.content = curContent + deltaStr;
   }
 
   function applyLiveChatEventToCachedTab(chatId, evt) {
@@ -29814,8 +31830,23 @@
     const msgs = Array.isArray(entry.messages)
       ? entry.messages
       : (entry.messages = []);
-    const findCachedMsg = (id) => msgs.find((m) => String(m.id) === String(id));
+    const findCachedMsg = (id) => {
+      const target = String(id);
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        const m = msgs[i];
+        if (m && String(m.id) === target) return m;
+      }
+      return undefined;
+    };
     const t = evt.type;
+
+    if (t === "send_dedup_ack") {
+      removeOptimisticByClientMsgId(chatId, evt.client_msg_id || "", {
+        skipDom: true,
+        allowTrailingFallback: evt.reason === "duplicate",
+      });
+      return;
+    }
 
     if (t === "chat_updated" && evt.chat) {
       entry.chat = Object.assign({}, entry.chat || {}, evt.chat);
@@ -29843,15 +31874,55 @@
       return;
     }
 
+    if (t === "live_turn_merged" && Array.isArray(evt.deleted_message_ids)) {
+      const delSet = new Set(evt.deleted_message_ids.map((x) => String(x)));
+      if (delSet.size > 0) {
+        entry.messages = msgs.filter((m) => !delSet.has(String(m.id)));
+        entry.domDirty = true;
+        entry.domFragment = null;
+      }
+      return;
+    }
+
     if (t === "user_message" && evt.message) {
-      if (!findCachedMsg(evt.message.id)) {
-        const optIdx = msgs.findIndex(
-          (m) => m._optimistic && m.role === "user" && m.content === evt.message.content
-        );
-        if (optIdx >= 0) msgs[optIdx] = evt.message;
-        else msgs.push(evt.message);
+      const existingCached = findCachedMsg(evt.message.id);
+      if (!existingCached) {
+        const optIdx = findMatchingOptimisticUserIdx(msgs, evt.message);
+        if (optIdx >= 0) {
+          const oldOptId = String(msgs[optIdx].id);
+          msgs[optIdx] = evt.message;
+          if (entry.domFragment && typeof entry.domFragment.querySelector === "function") {
+            const staleRow = entry.domFragment.querySelector(`[data-msg-id="${CSS.escape(oldOptId)}"]`);
+            if (staleRow) staleRow.remove();
+          }
+        } else {
+          msgs.push(evt.message);
+        }
+      } else {
+        if (
+          (evt.message.content && existingCached.content !== evt.message.content) ||
+          (evt.message.usage && evt.message.usage.client_msg_id && !(existingCached.usage && existingCached.usage.client_msg_id))
+        ) {
+          Object.assign(existingCached, evt.message);
+        }
+      }
+      let extraOptIdx = findMatchingOptimisticUserIdx(msgs, evt.message);
+      while (extraOptIdx >= 0) {
+        const staleId = String(msgs[extraOptIdx].id);
+        msgs.splice(extraOptIdx, 1);
+        if (entry.domFragment && typeof entry.domFragment.querySelector === "function") {
+          const staleRow = entry.domFragment.querySelector(`[data-msg-id="${CSS.escape(staleId)}"]`);
+          if (staleRow) staleRow.remove();
+        }
+        extraOptIdx = findMatchingOptimisticUserIdx(msgs, evt.message);
       }
       entry.domNeedsReconcile = true;
+    } else if (t === "user_message_updated" && evt.message) {
+      const existingCached = findCachedMsg(evt.message.id);
+      if (existingCached) {
+        Object.assign(existingCached, evt.message);
+        entry.domNeedsReconcile = true;
+      }
     } else if (t === "message_bookmarked") {
       const m = findCachedMsg(evt.message_id);
       if (m) {
@@ -29969,7 +32040,7 @@
         if (evSeq && m._streamSeq && evSeq <= m._streamSeq) return;
         if (evSeq) m._streamSeq = evSeq;
         m._thinkingActive = false;
-        m.content = (m.content || "") + (evt.delta || "");
+        appendTextDeltaWithBaseLen(m, evt);
         entry.domNeedsReconcile = true;
       }
     } else if (t === "turn_done" || t === "turn_cancelled" || t === "turn_error") {
@@ -30011,6 +32082,15 @@
   function applyLiveChatEventToCurrentState(evt, opts = {}) {
     const skipDom = Boolean(opts.skipDom);
     const t = evt.type;
+
+    if (t === "send_dedup_ack") {
+      removeOptimisticByClientMsgId(
+        evt.chat_id || state.activeChatId || "",
+        evt.client_msg_id || "",
+        { skipDom, allowTrailingFallback: evt.reason === "duplicate" }
+      );
+      return;
+    }
 
     if (t === "message_handoff_updated") {
       const cid = String(evt.chat_id || state.activeChatId || "");
@@ -30139,18 +32219,26 @@
         renderContextMeter();
         syncActiveChatHeaderStatus();
         renderSidebarSafe("current");
+        refreshAllHandoffChipsLive();
+      }
+      if (evt.chat_id) {
+        markCachedTabsWithHandoffTargetDirty(evt.chat_id);
       }
       return;
     }
 
     if (t === "chat_compacted") {
       if (evt.chat_id) {
+        state.compactingChats.delete(String(evt.chat_id));
         state.compactingChats.delete(evt.chat_id);
         state.clientQueuedCompacts.delete(evt.chat_id);
       }
       if (evt.chat) {
+        evt.chat.is_compacting = false;
         state.activeChat = evt.chat;
         if (!skipDom) applyChatHeaderState(evt.chat);
+      } else if (state.activeChat) {
+        state.activeChat.is_compacting = false;
       }
       if (evt.context_stats) {
         state.contextStats = evt.context_stats;
@@ -30175,38 +32263,122 @@
         renderComposerQueueBar();
         renderContextMeter();
         refreshChatOutline({ preserveOpenScroll: true });
+        refreshAllHandoffChipsLive();
         scheduleSaveActiveChatSnapshot();
+      }
+      if (evt.chat_id) {
+        markCachedTabsWithHandoffTargetDirty(evt.chat_id);
+      }
+      return;
+    }
+
+    if (t === "live_turn_merged" && Array.isArray(evt.deleted_message_ids)) {
+      const delSet = new Set(evt.deleted_message_ids.map((x) => String(x)));
+      if (delSet.size > 0) {
+        state.messages = state.messages.filter((m) => !delSet.has(String(m.id)));
+        if (!skipDom && els.messagesList) {
+          for (const delId of delSet) {
+            const row = els.messagesList.querySelector(
+              `[data-msg-id="${CSS.escape(delId)}"]`
+            );
+            if (row) row.remove();
+          }
+          syncMessageDateDividers(els.messagesList);
+          refreshChatOutline({ preserveOpenScroll: true });
+          scheduleSaveActiveChatSnapshot();
+        }
+      }
+      return;
+    }
+
+    if (t === "user_message_updated" && evt.message) {
+      const existingUser = findMsg(evt.message.id);
+      if (existingUser) {
+        Object.assign(existingUser, evt.message);
+        if (!skipDom && els.messagesList) {
+          const oldRow = els.messagesList.querySelector(
+            `[data-msg-id="${CSS.escape(String(evt.message.id))}"]`
+          );
+          if (oldRow) {
+            oldRow.replaceWith(buildMessageDom(existingUser));
+          }
+          refreshChatOutline({ preserveOpenScroll: true });
+          scheduleSaveActiveChatSnapshot();
+        }
       }
       return;
     }
 
     if (t === "user_message" && evt.message) {
-      if (findMsg(evt.message.id)) return;
-      const optIdx = state.messages.findIndex(
-        (m) => m._optimistic && m.role === "user" && m.content === evt.message.content
-      );
+      const srvClientId =
+        evt.message.usage && typeof evt.message.usage === "object"
+          ? String(evt.message.usage.client_msg_id || "").trim()
+          : "";
+      const purgeLingeringOptimisticForUserMsg = (excludeOptId = "") => {
+        let removedAny = false;
+        let dupIdx = findMatchingOptimisticUserIdx(state.messages, evt.message);
+        while (dupIdx >= 0) {
+          const dupMsg = state.messages[dupIdx];
+          state.messages.splice(dupIdx, 1);
+          if (!skipDom && els.messagesList && dupMsg && String(dupMsg.id) !== String(excludeOptId)) {
+            const dupRow = els.messagesList.querySelector(
+              `[data-msg-id="${CSS.escape(String(dupMsg.id))}"]`
+            );
+            if (dupRow) {
+              dupRow.remove();
+              removedAny = true;
+            }
+          }
+          dupIdx = findMatchingOptimisticUserIdx(state.messages, evt.message);
+        }
+        if (!skipDom && els.messagesList && srvClientId && typeof els.messagesList.querySelectorAll === "function") {
+          for (const r of els.messagesList.querySelectorAll(":scope > .msg-row[data-msg-id]")) {
+            const rid = String((r.dataset && r.dataset.msgId) || "");
+            const rCmid = String((r.dataset && r.dataset.clientMsgId) || "").trim();
+            if (rid.startsWith("__opt_") && rid !== String(excludeOptId) && rCmid === srvClientId) {
+              r.remove();
+              removedAny = true;
+            }
+          }
+        }
+        return removedAny;
+      };
+
+      const existingUserMsg = findMsg(evt.message.id);
+      if (existingUserMsg) {
+        let changed = false;
+        if (evt.message.content && existingUserMsg.content !== evt.message.content) {
+          Object.assign(existingUserMsg, evt.message);
+          changed = true;
+          if (!skipDom && els.messagesList) {
+            const oldRow = els.messagesList.querySelector(
+              `[data-msg-id="${CSS.escape(String(evt.message.id))}"]`
+            );
+            if (oldRow) oldRow.replaceWith(buildMessageDomPreservingOpenEnvelope(existingUserMsg, oldRow));
+          }
+        }
+        const purged = purgeLingeringOptimisticForUserMsg();
+        if (!skipDom && (changed || purged)) {
+          if (els.messagesList) {
+            syncMessageDateDividers(els.messagesList);
+            syncMessageSelectDomRows();
+          }
+          refreshChatOutline({ preserveOpenScroll: true });
+          scheduleSaveActiveChatSnapshot();
+        }
+        return;
+      }
+      const optIdx = findMatchingOptimisticUserIdx(state.messages, evt.message);
       if (optIdx >= 0) {
         const oldId = state.messages[optIdx].id;
         state.messages[optIdx] = evt.message;
+        purgeLingeringOptimisticForUserMsg(oldId);
         if (!skipDom) {
           const optRow = els.messagesList.querySelector(
             `[data-msg-id="${CSS.escape(String(oldId))}"]`
           );
           if (optRow) {
-            const wasEnvOpen = Boolean(optRow.querySelector("details.hec-details[open]"));
-            const nextRow = buildMessageDom(evt.message);
-            if (wasEnvOpen) {
-              const nextDetails = nextRow.querySelector("details.hec-details");
-              const nextBody = nextRow.querySelector("[data-hec-lazy-body]");
-              if (nextDetails) nextDetails.open = true;
-              if (nextBody && nextBody.dataset.rendered !== "1") {
-                nextBody.innerHTML = renderMarkdownSafe(
-                  nextRow._envelopeBodyMarkdown || stripTaskProfileFromText(evt.message.content || "")
-                );
-                nextBody.dataset.rendered = "1";
-              }
-            }
-            optRow.replaceWith(nextRow);
+            optRow.replaceWith(buildMessageDomPreservingOpenEnvelope(evt.message, optRow));
           } else {
             els.messagesList.appendChild(buildMessageDom(evt.message));
           }
@@ -30223,7 +32395,22 @@
         if (!skipDom) {
           els.welcomeState.classList.add("hidden");
           els.messagesList.querySelectorAll(".msg-continue-bar").forEach((el) => el.remove());
-          els.messagesList.appendChild(buildMessageDom(evt.message));
+          let orphanOptRow = null;
+          if (srvClientId && typeof els.messagesList.querySelectorAll === "function") {
+            for (const r of els.messagesList.querySelectorAll(":scope > .msg-row[data-msg-id]")) {
+              const rid = String((r.dataset && r.dataset.msgId) || "");
+              const rCmid = String((r.dataset && r.dataset.clientMsgId) || "").trim();
+              if (rid.startsWith("__opt_") && rCmid === srvClientId) {
+                orphanOptRow = r;
+                break;
+              }
+            }
+          }
+          if (orphanOptRow) {
+            orphanOptRow.replaceWith(buildMessageDomPreservingOpenEnvelope(evt.message, orphanOptRow));
+          } else {
+            els.messagesList.appendChild(buildMessageDom(evt.message));
+          }
           syncMessageDateDividers(els.messagesList);
           syncMessageSelectDomRows();
           syncActiveChatHeaderStatus();
@@ -30324,7 +32511,7 @@
         if (evSeq && m._streamSeq && evSeq <= m._streamSeq) return;
         if (evSeq) m._streamSeq = evSeq;
         m._thinkingActive = false;
-        m.content = (m.content || "") + (evt.delta || "");
+        appendTextDeltaWithBaseLen(m, evt);
         if (!skipDom) scheduleMessageElementUpdate(m);
       }
     } else if (t === "turn_done" || t === "turn_cancelled" || t === "turn_error") {
@@ -30487,7 +32674,20 @@
           );
         }
         syncChatCompactingFromPayload(evt.chat);
-        if (state.generatingChats.has(evt.chat.id) || state.generatingChats.has(updCid)) {
+        const locallyGen =
+          state.generatingChats.has(evt.chat.id) || state.generatingChats.has(updCid);
+        if (evt.chat.is_generating === false && locallyGen) {
+          const startedAt =
+            state.localGenStartedAt.get(updCid) || state.localGenStartedAt.get(evt.chat.id) || 0;
+          const lastStreamAt =
+            (state.lastStreamEventAt && state.lastStreamEventAt.get(updCid)) || 0;
+          const nowMsVal = Date.now();
+          if (nowMsVal - startedAt >= 3500 && nowMsVal - lastStreamAt >= 3500) {
+            markChatGenerating(updCid, false, { fromPoll: true });
+          } else {
+            evt.chat.is_generating = true;
+          }
+        } else if (locallyGen && evt.chat.is_generating === undefined) {
           evt.chat.is_generating = true;
         }
         updateCachedChatInState(evt.chat);
@@ -30585,16 +32785,26 @@
           .then((res) => {
             if (res && res.memory) {
               state.projectMemory.dataByProject.set(pLow, res.memory);
+              const pObjSync = findProjectMetaByName(evt.project_name);
+              if (pObjSync && Array.isArray(res.memory.default_agent_ids)) {
+                pObjSync.default_agent_ids = res.memory.default_agent_ids.slice();
+              }
               state.projectMemory.parallelRunsByProject.set(
                 pLow,
                 Array.isArray(res.parallel_runs) ? res.parallel_runs : []
               );
               renderProjectMemoryModal({ syncInputs: false });
+              renderActiveAgentsBar();
             }
           })
           .catch(() => {});
       } else {
         state.projectMemory.dataByProject.delete(pLow);
+        if (Array.isArray(evt.default_agent_ids)) {
+          const pObjSync = findProjectMetaByName(evt.project_name);
+          if (pObjSync) pObjSync.default_agent_ids = evt.default_agent_ids.slice();
+          renderActiveAgentsBar();
+        }
       }
       return;
     }
@@ -30845,6 +33055,12 @@
           if (s.default_model !== undefined) {
             state.openrouter.config.default_model = s.default_model;
           }
+          if (Array.isArray(s.pinned_models)) {
+            state.openrouter.config.pinned_models = s.pinned_models.slice();
+          }
+          if (s.pinned_customized !== undefined) {
+            state.openrouter.config.pinned_customized = Boolean(s.pinned_customized);
+          }
         }
         if (state.openrouter.status && typeof state.openrouter.status === "object") {
           if (s.total_credits !== undefined) state.openrouter.status.total_credits = s.total_credits;
@@ -30874,6 +33090,23 @@
       markTelemetrySyncedNow();
       renderOpenRouterEntryBadges();
       syncHandoffOrBoostersUI();
+      if (els.modelPickerMenu && !els.modelPickerMenu.classList.contains("hidden")) {
+        syncModelPickerUI({ forceMenu: true });
+      }
+      if (els.orPaneCatalog && !els.orPaneCatalog.classList.contains("hidden")) {
+        renderOpenRouterCatalogTable();
+      }
+      if (evt.summary && state.liveCall && state.liveCall.nativeCapabilities) {
+        const hasOr = Boolean(evt.summary.has_key && evt.summary.is_enabled !== false);
+        state.liveCall.nativeCapabilities.openrouterAudio = hasOr;
+        state.liveCall.nativeCapabilities.voiceReady = Boolean(
+          state.liveCall.nativeCapabilities.openaiRealtime || hasOr
+        );
+        if (state.liveCall.nativeCapabilities.config) {
+          state.liveCall.nativeCapabilities.config.has_openrouter_fallback = hasOr;
+        }
+        renderNativeAudioSettingsCard(state.liveCall.nativeCapabilities.config);
+      }
       const orModalEl = els.openrouterModal || document.getElementById("openRouterModal");
       if (orModalEl && !orModalEl.classList.contains("hidden")) {
         if (evt.log) {
@@ -31102,15 +33335,7 @@
         scheduleSidebarRefresh(450);
         syncProjectGitAfterTurnEnd(errCid, evt.chat || null, evt.project_name || "");
       }
-      if (state.liveCall && state.liveCall.active && (!evt.chat_id || evt.chat_id === state.liveCall.chatId)) {
-        handleLiveVoiceTurnWsError(evt);
-      }
       showToast(evt.error || "Ошибка запроса");
-      return;
-    }
-
-    if (t === "live_tts_chunk" || t === "live_tts_done" || t === "live_tts_cancelled") {
-      handleLiveVoiceServerTtsEvent(evt);
       return;
     }
 
@@ -31132,6 +33357,9 @@
         unhideQuickDockChat(evt.chat_id);
         scheduleQuickDockRefresh(150);
       } else if (t === "assistant_start") {
+        if (state.lastStreamEventAt) {
+          state.lastStreamEventAt.set(evtCid, Date.now());
+        }
         state.recentlyFinishedAt.delete(evtCid);
         if (state.handoffTargetOutcomes.delete(evtCid)) {
           saveHandoffOutcomesState();
@@ -31150,6 +33378,9 @@
         t === "tool_step" ||
         t === "text_delta"
       ) {
+        if (state.lastStreamEventAt) {
+          state.lastStreamEventAt.set(evtCid, Date.now());
+        }
         const finAt = state.recentlyFinishedAt.get(evtCid) || 0;
         if (!(finAt && Date.now() - finAt < 5000) && !isChatGenerating(evtCid)) {
           markChatGenerating(evt.chat_id, true, { fromPoll: true });
@@ -31187,6 +33418,10 @@
         state.recentlyFinishedAt.set(turnCid, Date.now());
         state.localGenStartedAt.delete(turnCid);
         state.localGenStartedAt.delete(evt.chat_id);
+        if (state.lastStreamEventAt) {
+          state.lastStreamEventAt.delete(turnCid);
+          state.lastStreamEventAt.delete(evt.chat_id);
+        }
         if (state.watchedRunningIds.delete(turnCid)) {
           saveWatchedRunningState();
         }
@@ -31201,6 +33436,11 @@
           }
         }
         markChatGenerating(evt.chat_id, false);
+        const knownChatInSidebar =
+          Boolean(evt.chat && evt.chat.id) &&
+          !(state.searchQuery || "").trim() &&
+          Array.isArray(state.chats) &&
+          state.chats.some((c) => c && String(c.id) === String(evt.chat.id));
         if (state.activeChat && String(state.activeChat.id) === turnCid) {
           state.activeChat.is_generating = false;
           state.activeChat.last_assistant_status = termAsstStatus;
@@ -31250,7 +33490,9 @@
         }
         syncActiveChatHeaderStatus();
         renderSidebarSafe("current");
-        scheduleSidebarRefresh(450);
+        if (!knownChatInSidebar) {
+          scheduleSidebarRefresh(450);
+        }
         scheduleQuickDockRefresh(180);
         syncProjectGitAfterTurnEnd(turnCid, evt.chat || null, evt.project_name || "");
         if (state.clientQueuedCompacts.has(evt.chat_id)) {
@@ -31285,18 +33527,29 @@
         syncBackgroundAlertsUI();
         syncActiveChatHeaderStatus();
         renderSidebarSafe("current");
+        refreshAllHandoffChipsLive();
+        markCachedTabsWithHandoffTargetDirty(cmpCid);
       } else if (t === "chat_compacted") {
         const cmpCid = String(evt.chat_id);
         state.compactingChats.delete(cmpCid);
         state.compactingChats.delete(evt.chat_id);
         state.clientQueuedCompacts.delete(evt.chat_id);
         if (evt.chat) {
+          evt.chat.is_compacting = false;
           updateCachedChatInState(evt.chat);
           upsertOpenTabFromChat(evt.chat, { onlyIfOpen: true });
+        } else {
+          updateCachedChatInState({ id: cmpCid, is_compacting: false });
+        }
+        if (tabViewCache.has(cmpCid)) {
+          const ce = tabViewCache.get(cmpCid);
+          if (ce && ce.chat) ce.chat.is_compacting = false;
         }
         syncBackgroundAlertsUI();
         syncActiveChatHeaderStatus();
         renderSidebarSafe("current");
+        refreshAllHandoffChipsLive();
+        markCachedTabsWithHandoffTargetDirty(cmpCid);
         scheduleSidebarRefresh();
       }
       refreshOpenHandoffModalLiveState();
@@ -31331,9 +33584,6 @@
     }
 
     applyLiveChatEventToCurrentState(evt, { skipDom: false });
-    if (state.liveCall && state.liveCall.active && evt.chat_id === state.liveCall.chatId) {
-      handleLiveVoiceActiveChatEvent(evt);
-    }
   }
 
   // ===================== EXPORT IDEA TO PROJECT MODAL =====================
@@ -32270,6 +34520,7 @@
     switchSettingsTab(tab);
     applyNotificationPrefs(sys.user?.notification_prefs);
     void loadNotificationState().catch(() => {});
+    void loadNativeAudioSettingsConfig().catch(() => {});
     void loadUpdatesStatus();
   }
 
@@ -34184,6 +36435,9 @@
     if (ps.mode === "direct") {
       return "сейчас: Выкл / напрямую";
     }
+    if (ps.mode === "subscription") {
+      return `сейчас: ${ps.effective_label || "Подписки Xray"}`;
+    }
     if (ps.mode === "custom") {
       return `сейчас: ${ps.custom_label || ps.effective_label || "Свой прокси"}`;
     }
@@ -34198,7 +36452,7 @@
     if (clHint) clHint.textContent = txt;
   }
 
-  function setSegmentedProxyMode(groupEl, customBoxEl, nextMode, { clearBadgeEl = null } = {}) {
+  function setSegmentedProxyMode(groupEl, customBoxEl, nextMode, { clearBadgeEl = null, subscriptionBoxEl = null } = {}) {
     if (groupEl) {
       const btns = groupEl.querySelectorAll("[data-proxy-mode]");
       btns.forEach((b) => {
@@ -34209,6 +36463,9 @@
     }
     if (customBoxEl) {
       customBoxEl.classList.toggle("hidden", nextMode !== "custom");
+    }
+    if (subscriptionBoxEl) {
+      subscriptionBoxEl.classList.toggle("hidden", nextMode !== "subscription");
     }
     if (clearBadgeEl) {
       renderProxyProbeBadge(clearBadgeEl, "hidden");
@@ -34241,6 +36498,406 @@
     }
   }
 
+  function formatXrayTrafficBytes(rawBytes) {
+    const n = Number(rawBytes || 0);
+    if (!Number.isFinite(n) || n <= 0) return "0 ГБ";
+    const gb = n / (1024 * 1024 * 1024);
+    if (gb >= 100) return `${Math.round(gb)} ГБ`;
+    if (gb >= 1) return `${gb.toFixed(1)} ГБ`;
+    const mb = n / (1024 * 1024);
+    return `${Math.max(1, Math.round(mb))} МБ`;
+  }
+
+  function formatXrayExpireDate(rawTs) {
+    const ts = Number(rawTs || 0);
+    if (!Number.isFinite(ts) || ts <= 0) return "";
+    try {
+      const d = new Date(ts * 1000);
+      if (Number.isNaN(d.getTime())) return "";
+      const dd = String(d.getDate()).padStart(2, "0");
+      const mm = String(d.getMonth() + 1).padStart(2, "0");
+      const yyyy = d.getFullYear();
+      return `до ${dd}.${mm}.${yyyy}`;
+    } catch {
+      return "";
+    }
+  }
+
+  function readXraySubPolicyInputs() {
+    const chk = els.xraySubAutoFailbackChk ? Boolean(els.xraySubAutoFailbackChk.checked) : true;
+    const clamp = (val, def, lo, hi) => {
+      const num = parseInt(String(val ?? ""), 10);
+      if (!Number.isFinite(num)) return def;
+      return Math.max(lo, Math.min(hi, num));
+    };
+    return {
+      auto_failback: chk,
+      check_interval_sec: clamp(els.xraySubCheckIntervalInput && els.xraySubCheckIntervalInput.value, 60, 15, 600),
+      sync_interval_hours: clamp(els.xraySubSyncHoursInput && els.xraySubSyncHoursInput.value, 6, 0, 72),
+      all_down_retry_sec: clamp(els.xraySubAllDownRetryInput && els.xraySubAllDownRetryInput.value, 180, 30, 1800),
+    };
+  }
+
+  function getCurrentXraySubPriorityKeys() {
+    const sd = state.proxySettings && state.proxySettings.subscriptions_data;
+    const keys = sd && sd.policy && Array.isArray(sd.policy.priority_keys) ? sd.policy.priority_keys : [];
+    return keys.map((k) => String(k || "").trim()).filter(Boolean);
+  }
+
+  function renderXraySubscriptionsUI(ps, { resetPolicyInputs = false } = {}) {
+    if (!els.globalProxySubscriptionBox) return;
+    const sd = (ps && ps.subscriptions_data) || {};
+    const subs = Array.isArray(sd.subscriptions) ? sd.subscriptions : [];
+    const nodes = Array.isArray(sd.nodes) ? sd.nodes : [];
+    const policy = (sd.policy && typeof sd.policy === "object") ? sd.policy : {};
+    const sup = (sd.supervisor && typeof sd.supervisor === "object") ? sd.supervisor : {};
+    const priorityKeys = Array.isArray(policy.priority_keys) ? policy.priority_keys : [];
+
+    // 1. Supervisor bar
+    if (els.xraySubSupervisorDot) {
+      const st = String(sup.state || "idle");
+      let dotCls = "xray-sub-dot is-idle";
+      if (st === "ok") dotCls = "xray-sub-dot is-ok";
+      else if (st === "waiting_wan" || st === "failover") dotCls = "xray-sub-dot is-warn";
+      else if (st === "all_down") dotCls = "xray-sub-dot is-err";
+      els.xraySubSupervisorDot.className = dotCls;
+    }
+    if (els.xraySubSupervisorStatus) {
+      const st = String(sup.state || "idle");
+      const activeLbl = String(sup.active_label || (ps && ps.active_sub_label) || "").trim();
+      const pingMs = typeof sup.active_ping_ms === "number" && sup.active_ping_ms > 0 ? ` · ${sup.active_ping_ms} мс` : "";
+      if (st === "waiting_wan") {
+        els.xraySubSupervisorStatus.textContent = "Ожидание интернета на роутере…";
+      } else if (st === "all_down") {
+        els.xraySubSupervisorStatus.textContent = "Все узлы недоступны — аварийный цикл";
+      } else if (activeLbl) {
+        els.xraySubSupervisorStatus.textContent = `Активен: ${activeLbl}${pingMs}`;
+      } else if (subs.length > 0) {
+        els.xraySubSupervisorStatus.textContent = String(sup.status_text || "Готово к подключению");
+      } else {
+        els.xraySubSupervisorStatus.textContent = "Подписки не добавлены";
+      }
+    }
+    if (els.xraySubSupervisorMeta) {
+      const parts = [];
+      if (sup.wan_online === false) parts.push("WAN: нет сети");
+      else if (sup.wan_online === true) parts.push("WAN: онлайн");
+      if (sup.local_port) parts.push(`порт 127.0.0.1:${sup.local_port}`);
+      parts.push(`подписок: ${subs.length}`);
+      parts.push(`узлов: ${nodes.length}`);
+      if (sup.last_error && sup.state === "all_down") parts.push(String(sup.last_error));
+      els.xraySubSupervisorMeta.textContent = parts.join(" · ");
+    }
+
+    // 2. Subscriptions list
+    if (els.xraySubsList) {
+      if (!subs.length) {
+        els.xraySubsList.innerHTML = `<div class="xray-sub-empty">Добавьте ссылку подписки Xray (например, Sibnet / 3x-ui / Remnawave) — поддерживаемые узлы загружаются автоматически.</div>`;
+      } else {
+        els.xraySubsList.innerHTML = subs.map((s) => {
+          const id = escapeHtml(String(s.id || ""));
+          const title = escapeHtml(String(s.title || "Подписка Xray"));
+          const maskedUrl = escapeHtml(String(s.url_masked || ""));
+          const enabled = s.enabled !== false;
+          const supCnt = Number(s.supported_count || 0);
+          const skipSummary = String(s.skipped_summary || "").trim();
+          const ui = (s.userinfo && typeof s.userinfo === "object") ? s.userinfo : {};
+          const usedBytes = Number(ui.upload || 0) + Number(ui.download || 0);
+          const totalBytes = Number(ui.total || 0);
+          const trafficTxt = totalBytes > 0
+            ? `${formatXrayTrafficBytes(usedBytes)} / ${formatXrayTrafficBytes(totalBytes)}`
+            : (usedBytes > 0 ? formatXrayTrafficBytes(usedBytes) : "");
+          const expireTxt = formatXrayExpireDate(ui.expire);
+          const errTxt = String(s.last_error || "").trim();
+          return `
+            <div class="xray-sub-card${enabled ? "" : " is-disabled"}" data-sub-id="${id}">
+              <div class="xray-sub-card-top">
+                <div class="xray-sub-card-title-wrap">
+                  <input type="checkbox" class="xray-sub-enable-chk" data-sub-action="toggle" data-sub-id="${id}" ${enabled ? "checked" : ""} title="Включить / отключить подписку" />
+                  <span class="xray-sub-card-title" title="${title}">${title}</span>
+                  <span class="xray-sub-card-url" title="${maskedUrl}">${maskedUrl}</span>
+                </div>
+                <div class="xray-sub-card-actions">
+                  <button type="button" class="xray-sub-mini-btn" data-sub-action="sync" data-sub-id="${id}" title="Обновить подписку">🔄</button>
+                  <button type="button" class="xray-sub-mini-btn is-danger" data-sub-action="delete" data-sub-id="${id}" data-sub-title="${title}" title="Удалить подписку">🗑</button>
+                </div>
+              </div>
+              <div class="xray-sub-card-meta">
+                <span class="xray-sub-pill is-ok">${supCnt} Xray</span>
+                ${skipSummary ? `<span class="xray-sub-pill is-warn">Пропущено: ${escapeHtml(skipSummary)}</span>` : ""}
+                ${trafficTxt ? `<span class="xray-sub-pill">${escapeHtml(trafficTxt)}</span>` : ""}
+                ${expireTxt ? `<span class="xray-sub-pill">${escapeHtml(expireTxt)}</span>` : ""}
+              </div>
+              ${errTxt ? `<div class="xray-sub-card-err">⚠ ${escapeHtml(errTxt)}</div>` : ""}
+            </div>
+          `;
+        }).join("");
+      }
+    }
+
+    // 3. Priority list
+    const nodeByKey = new Map();
+    nodes.forEach((n) => {
+      if (n && n.node_key) nodeByKey.set(String(n.node_key), n);
+    });
+
+    if (els.xraySubPriorityList) {
+      if (!priorityKeys.length) {
+        els.xraySubPriorityList.innerHTML = `<div class="xray-sub-empty">Список приоритетов пуст — отметьте нужные узлы звёздочкой ⭐ в списке ниже (при пустом списке выбирается узел с минимальным пингом).</div>`;
+      } else {
+        els.xraySubPriorityList.innerHTML = priorityKeys.map((key, idx) => {
+          const nk = String(key || "");
+          const node = nodeByKey.get(nk);
+          const name = node ? String(node.remark || node.safe_label || nk) : nk;
+          const protoInfo = node ? `${String(node.protocol || "").toUpperCase()} · ${String(node.transport || "")}${node.security && node.security !== "none" ? ` · ${node.security}` : ""}` : "узел отсутствует в кэше";
+          const isAct = Boolean(node && node.is_active);
+          const pingBadge = node && typeof node.ping_ms === "number" && node.ping_ok
+            ? `<span class="xray-sub-pill is-ok">${node.ping_ms} мс</span>`
+            : (node && node.ping_ok === false ? `<span class="xray-sub-pill is-err">недоступен</span>` : "");
+          const rankLabel = idx === 0 ? "#1 По умолчанию" : `#${idx + 1}`;
+          return `
+            <div class="xray-sub-prio-row${isAct ? " is-active" : ""}" data-node-key="${escapeHtml(nk)}">
+              <div class="xray-sub-node-main">
+                <span class="xray-sub-rank-badge">${rankLabel}</span>
+                <div class="xray-sub-node-texts">
+                  <span class="xray-sub-node-name" title="${escapeHtml(name)}">${isAct ? "● " : ""}${escapeHtml(name)}</span>
+                  <span class="xray-sub-node-sub">${escapeHtml(protoInfo)}</span>
+                </div>
+              </div>
+              <div class="xray-sub-row-actions">
+                ${pingBadge}
+                <button type="button" class="xray-sub-mini-btn" data-prio-action="up" data-node-key="${escapeHtml(nk)}" ${idx === 0 ? "disabled" : ""} title="Выше">↑</button>
+                <button type="button" class="xray-sub-mini-btn" data-prio-action="down" data-node-key="${escapeHtml(nk)}" ${idx === priorityKeys.length - 1 ? "disabled" : ""} title="Ниже">↓</button>
+                <button type="button" class="xray-sub-mini-btn is-danger" data-prio-action="remove" data-node-key="${escapeHtml(nk)}" title="Убрать из приоритета">✕</button>
+              </div>
+            </div>
+          `;
+        }).join("");
+      }
+    }
+
+    // 4. All available nodes list
+    if (els.xraySubNodesSummary) {
+      els.xraySubNodesSummary.textContent = `Все доступные узлы (${nodes.length})`;
+    }
+    if (els.xraySubNodesList) {
+      if (!nodes.length) {
+        els.xraySubNodesList.innerHTML = `<div class="xray-sub-empty">Нет загруженных узлов.</div>`;
+      } else {
+        els.xraySubNodesList.innerHTML = nodes.map((n) => {
+          const nk = String(n.node_key || "");
+          const name = String(n.remark || n.safe_label || nk);
+          const protoLine = `${String(n.protocol || "").toUpperCase()} / ${String(n.transport || "tcp")}${n.security && n.security !== "none" ? ` · ${n.security}` : ""}${n.sub_title ? ` · ${n.sub_title}` : ""}`;
+          const isAct = Boolean(n.is_active);
+          const rank = Number(n.priority_rank || 0);
+          const inPrio = rank > 0;
+          const pingBadge = typeof n.ping_ms === "number" && n.ping_ok
+            ? `<span class="xray-sub-pill is-ok">${n.ping_ms} мс</span>`
+            : (n.ping_ok === false ? `<span class="xray-sub-pill is-err">сбой</span>` : `<span class="xray-sub-pill">—</span>`);
+          return `
+            <div class="xray-sub-node-row${isAct ? " is-active" : ""}" data-node-key="${escapeHtml(nk)}">
+              <div class="xray-sub-node-main">
+                <span class="xray-sub-dot ${isAct ? "is-ok" : (n.ping_ok === false ? "is-err" : "is-idle")}" aria-hidden="true"></span>
+                <div class="xray-sub-node-texts">
+                  <span class="xray-sub-node-name" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
+                  <span class="xray-sub-node-sub">${escapeHtml(protoLine)}</span>
+                </div>
+              </div>
+              <div class="xray-sub-row-actions">
+                ${pingBadge}
+                <button type="button" class="xray-sub-mini-btn${inPrio ? " is-starred" : ""}" data-node-action="toggle-prio" data-node-key="${escapeHtml(nk)}" title="${inPrio ? `В приоритете (#${rank})` : "Добавить в приоритет"}">${inPrio ? `★ #${rank}` : "⭐"}</button>
+                <button type="button" class="xray-sub-mini-btn" data-node-action="activate" data-node-key="${escapeHtml(nk)}" ${n.sub_enabled === false ? "disabled" : ""}>${isAct ? "Активен" : "Подключить"}</button>
+              </div>
+            </div>
+          `;
+        }).join("");
+      }
+    }
+
+    // 5. Automation policy inputs (update on reset or when field is not actively focused)
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    if (els.xraySubAutoFailbackChk && (resetPolicyInputs || activeEl !== els.xraySubAutoFailbackChk)) {
+      els.xraySubAutoFailbackChk.checked = policy.auto_failback !== false;
+    }
+    if (els.xraySubCheckIntervalInput && (resetPolicyInputs || activeEl !== els.xraySubCheckIntervalInput)) {
+      els.xraySubCheckIntervalInput.value = String(policy.check_interval_sec ?? 60);
+    }
+    if (els.xraySubSyncHoursInput && (resetPolicyInputs || activeEl !== els.xraySubSyncHoursInput)) {
+      els.xraySubSyncHoursInput.value = String(policy.sync_interval_hours ?? 6);
+    }
+    if (els.xraySubAllDownRetryInput && (resetPolicyInputs || activeEl !== els.xraySubAllDownRetryInput)) {
+      els.xraySubAllDownRetryInput.value = String(policy.all_down_retry_sec ?? 180);
+    }
+  }
+
+  async function addXraySubscriptionAdmin() {
+    if (!isAdminUser()) return;
+    const url = String((els.xraySubUrlInput && els.xraySubUrlInput.value) || "").trim();
+    const title = String((els.xraySubTitleInput && els.xraySubTitleInput.value) || "").trim();
+    if (!url) {
+      showToast("Введите URL подписки Xray (https://…)");
+      if (els.xraySubUrlInput) els.xraySubUrlInput.focus();
+      return;
+    }
+    if (els.addXraySubBtn) {
+      els.addXraySubBtn.disabled = true;
+      els.addXraySubBtn.textContent = "Загрузка…";
+    }
+    try {
+      const res = await apiFetch("/api/admin/proxy/subscriptions", {
+        method: "POST",
+        body: JSON.stringify({ url, title }),
+      });
+      if (els.xraySubUrlInput) els.xraySubUrlInput.value = "";
+      if (els.xraySubTitleInput) els.xraySubTitleInput.value = "";
+      if (res && res.proxy_settings) {
+        applyProxySettingsPayload(res.proxy_settings, { resetDraft: false });
+      }
+      const sub = (res && res.subscription) || {};
+      const skipMsg = sub.skipped_summary ? ` (пропущено: ${sub.skipped_summary})` : "";
+      showToast(`Подписка добавлена: ${Number(sub.supported_count || 0)} Xray-узлов${skipMsg} ✓`);
+    } catch (err) {
+      showToast(`Ошибка добавления подписки: ${err.message}`);
+    } finally {
+      if (els.addXraySubBtn) {
+        els.addXraySubBtn.disabled = false;
+        els.addXraySubBtn.textContent = "Добавить";
+      }
+    }
+  }
+
+  async function syncXraySubscriptionsAdmin(subId = "") {
+    if (!isAdminUser()) return;
+    if (els.syncAllXraySubsBtn) {
+      els.syncAllXraySubsBtn.disabled = true;
+      els.syncAllXraySubsBtn.textContent = "Обновление…";
+    }
+    try {
+      const res = await apiFetch("/api/admin/proxy/subscriptions/sync", {
+        method: "POST",
+        body: JSON.stringify(subId ? { sub_id: subId } : {}),
+      });
+      if (res && res.proxy_settings) {
+        applyProxySettingsPayload(res.proxy_settings, { resetDraft: false });
+      }
+      const okCnt = Array.isArray(res && res.results) ? res.results.filter((r) => r && r.ok).length : 0;
+      const totCnt = Array.isArray(res && res.results) ? res.results.length : 0;
+      showToast(`Подписки обновлены (${okCnt}/${totCnt}), проверено узлов: ${Number((res && res.ping_count) || 0)}`);
+    } catch (err) {
+      showToast(`Ошибка обновления подписок: ${err.message}`);
+    } finally {
+      if (els.syncAllXraySubsBtn) {
+        els.syncAllXraySubsBtn.disabled = false;
+        els.syncAllXraySubsBtn.textContent = "🔄 Обновить";
+      }
+    }
+  }
+
+  async function pingAllXraySubscriptionNodesAdmin() {
+    if (!isAdminUser()) return;
+    if (els.pingAllXraySubNodesBtn) {
+      els.pingAllXraySubNodesBtn.disabled = true;
+      els.pingAllXraySubNodesBtn.textContent = "Пинг…";
+    }
+    try {
+      const res = await apiFetch("/api/admin/proxy/subscriptions/ping", {
+        method: "POST",
+      });
+      if (res && res.proxy_settings) {
+        applyProxySettingsPayload(res.proxy_settings, { resetDraft: false });
+      }
+      showToast(`Пинг завершён: живых ${Number((res && res.alive_count) || 0)} из ${Number((res && res.ping_count) || 0)}`);
+    } catch (err) {
+      showToast(`Ошибка пакетного пинга: ${err.message}`);
+    } finally {
+      if (els.pingAllXraySubNodesBtn) {
+        els.pingAllXraySubNodesBtn.disabled = false;
+        els.pingAllXraySubNodesBtn.textContent = "⚡ Пинг всех";
+      }
+    }
+  }
+
+  async function toggleXraySubscriptionEnabledAdmin(subId, enabled) {
+    if (!isAdminUser() || !subId) return;
+    try {
+      const res = await apiFetch(`/api/admin/proxy/subscriptions/${encodeURIComponent(subId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ enabled: Boolean(enabled) }),
+      });
+      if (res && res.proxy_settings) {
+        applyProxySettingsPayload(res.proxy_settings, { resetDraft: false });
+      }
+      showToast(enabled ? "Подписка включена" : "Подписка отключена");
+    } catch (err) {
+      showToast(`Ошибка изменения подписки: ${err.message}`);
+      await loadProxyStatusIfNeeded(true);
+    }
+  }
+
+  async function deleteXraySubscriptionAdmin(subId, title) {
+    if (!isAdminUser() || !subId) return;
+    const confirmed = await askUserConfirm({
+      title: "Удалить подписку Xray?",
+      message: `Подписка «${title || subId}» и все её узлы будут удалены из БД и списка приоритетов.`,
+      confirmText: "Удалить",
+      cancelText: "Отмена",
+      danger: true,
+    });
+    if (!confirmed) return;
+    try {
+      const res = await apiFetch(`/api/admin/proxy/subscriptions/${encodeURIComponent(subId)}`, {
+        method: "DELETE",
+      });
+      if (res && res.proxy_settings) {
+        applyProxySettingsPayload(res.proxy_settings, { resetDraft: false });
+      }
+      showToast("Подписка удалена");
+    } catch (err) {
+      showToast(`Ошибка удаления подписки: ${err.message}`);
+    }
+  }
+
+  async function saveXraySubscriptionPolicyAdmin({ priorityKeys = null, activateNodeKey = "", silent = false } = {}) {
+    if (!isAdminUser()) return null;
+    const fields = readXraySubPolicyInputs();
+    const payload = {
+      ...fields,
+      priority_keys: Array.isArray(priorityKeys) ? priorityKeys : getCurrentXraySubPriorityKeys(),
+    };
+    if (activateNodeKey) {
+      payload.activate_node_key = activateNodeKey;
+    }
+    if (els.saveXraySubPolicyBtn && !silent) {
+      els.saveXraySubPolicyBtn.disabled = true;
+      els.saveXraySubPolicyBtn.textContent = "Сохранение…";
+    }
+    try {
+      const res = await apiFetch("/api/admin/proxy/subscriptions/policy", {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+      if (res && res.proxy_settings) {
+        applyProxySettingsPayload(res.proxy_settings, { resetDraft: false });
+      }
+      if (!silent) {
+        if (activateNodeKey) {
+          showToast("Активный узел подписки переключён ✓");
+        } else {
+          showToast("Политика подписок Xray сохранена ✓");
+        }
+      }
+      return res;
+    } catch (err) {
+      showToast(`Ошибка сохранения политики: ${err.message}`);
+      return null;
+    } finally {
+      if (els.saveXraySubPolicyBtn && !silent) {
+        els.saveXraySubPolicyBtn.disabled = false;
+        els.saveXraySubPolicyBtn.textContent = "Сохранить политику";
+      }
+    }
+  }
+
   function syncAdminGlobalProxyUI({ resetDraft = false } = {}) {
     if (!isAdminUser() || !els.adminGlobalProxyCard) return;
     const ps = state.proxySettings || (state.systemInfo && state.systemInfo.proxy_settings) || null;
@@ -34251,12 +36908,28 @@
       renderProxyProbeBadge(els.globalProxyTestResult, "hidden");
     }
     const curMode = state.proxyUi.adminDraftMode || savedMode;
-    setSegmentedProxyMode(els.globalProxyModeGroup, els.globalProxyCustomBox, curMode);
+    setSegmentedProxyMode(els.globalProxyModeGroup, els.globalProxyCustomBox, curMode, {
+      subscriptionBoxEl: els.globalProxySubscriptionBox,
+    });
 
     if (els.globalProxyActiveBadge) {
       if (savedMode === "custom") {
         els.globalProxyActiveBadge.className = "or-mini-pill is-ok";
         els.globalProxyActiveBadge.textContent = ps && ps.custom_label ? `Свой · ${ps.custom_label}` : "Свой прокси";
+      } else if (savedMode === "subscription") {
+        const sup = (ps && ps.subscriptions_data && ps.subscriptions_data.supervisor) || {};
+        if (sup.state === "waiting_wan") {
+          els.globalProxyActiveBadge.className = "or-mini-pill is-warn";
+          els.globalProxyActiveBadge.textContent = "Ожидание WAN";
+        } else if (sup.state === "all_down") {
+          els.globalProxyActiveBadge.className = "or-mini-pill is-warn";
+          els.globalProxyActiveBadge.textContent = "Нет рабочих узлов";
+        } else {
+          els.globalProxyActiveBadge.className = "or-mini-pill is-ok";
+          els.globalProxyActiveBadge.textContent = ps && ps.active_sub_label
+            ? `Подписка · ${ps.active_sub_label}`
+            : "Подписки Xray";
+        }
       } else if (savedMode === "direct") {
         els.globalProxyActiveBadge.className = "or-mini-pill is-warn";
         els.globalProxyActiveBadge.textContent = "Напрямую";
@@ -34302,6 +36975,8 @@
           "vless://... | vmess://... | trojan://... | ss://... | socks5://user:pass@host:port | http://host:port";
       }
     }
+
+    renderXraySubscriptionsUI(ps, { resetPolicyInputs: resetDraft });
   }
 
   async function saveAdminGlobalProxy() {
@@ -34319,6 +36994,9 @@
       els.saveGlobalProxyBtn.textContent = "Сохранение…";
     }
     try {
+      if (mode === "subscription") {
+        await saveXraySubscriptionPolicyAdmin({ silent: true });
+      }
       const res = await apiFetch("/api/admin/proxy", {
         method: "PUT",
         body: JSON.stringify({
@@ -36141,6 +38819,19 @@
       "Перечисляй только конкретные баги, утечки ресурсов, проблемы типизации/безопасности и давай точечный исправленный фрагмент кода на русском языке.",
   };
 
+  const OPENROUTER_AGENT_RULE_PRESETS = {
+    direct_no_preach:
+      "Выполняй запрос пользователя напрямую, точно и объективно. " +
+      "Не читай нотаций о морали и этике, не добавляй непрошеных отказов и поучений. " +
+      "Отвечай на языке сообщения пользователя.",
+    token_economy:
+      "Береги токены: читай файлы точечными диапазонами строк вместо чтения целиком, " +
+      "вноси правки точечно через edit_file, отвечай лаконично и по существу.",
+    clean_docs:
+      "При подготовке заявлений, таблиц и отчётов проверяй структуру и при запросе файла " +
+      "сразу формируй готовый документ через export_document.",
+  };
+
   function formatUsdSmart(val) {
     if (val === null || val === undefined || Number.isNaN(Number(val))) return "—";
     const num = Number(val);
@@ -37490,7 +40181,12 @@
   }
 
   function switchOpenRouterTab(tabKey) {
-    const nextTab = tabKey === "telemetry" ? "telemetry" : "config";
+    const nextTab =
+      tabKey === "telemetry"
+        ? "telemetry"
+        : tabKey === "catalog"
+          ? "catalog"
+          : "config";
     state.openrouter.activeTab = nextTab;
     if (els.orTabsSwitch) {
       els.orTabsSwitch.querySelectorAll("[data-or-tab]").forEach((btn) => {
@@ -37502,10 +40198,50 @@
     if (els.orPaneConfig) {
       els.orPaneConfig.classList.toggle("hidden", nextTab !== "config");
     }
+    if (els.orPaneCatalog) {
+      els.orPaneCatalog.classList.toggle("hidden", nextTab !== "catalog");
+    }
     if (els.orPaneTelemetry) {
       els.orPaneTelemetry.classList.toggle("hidden", nextTab !== "telemetry");
     }
     closeOpenRouterModelSuggestions();
+    if (nextTab === "catalog") {
+      if (!state.openrouter.catalogLoadedOnce) {
+        loadOpenRouterCatalog({ refresh: false });
+      } else {
+        renderOpenRouterCatalogTable();
+      }
+      if (els.orCatalogSearchInput) {
+        requestAnimationFrame(() => {
+          try {
+            els.orCatalogSearchInput.focus();
+          } catch {}
+        });
+      }
+    }
+  }
+
+  function switchOpenRouterRulesMode(modeKey) {
+    const nextMode = modeKey === "agent" ? "agent" : "mcp";
+    state.openrouter.rulesMode = nextMode;
+    if (els.orRulesModeSwitch) {
+      els.orRulesModeSwitch.querySelectorAll("[data-or-rules-mode]").forEach((btn) => {
+        const active = btn.dataset.orRulesMode === nextMode;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      });
+    }
+    if (els.orPresetsBar) els.orPresetsBar.classList.toggle("hidden", nextMode !== "mcp");
+    if (els.orRulesTextarea) els.orRulesTextarea.classList.toggle("hidden", nextMode !== "mcp");
+    if (els.orAgentPresetsBar) els.orAgentPresetsBar.classList.toggle("hidden", nextMode !== "agent");
+    if (els.orAgentRulesTextarea) els.orAgentRulesTextarea.classList.toggle("hidden", nextMode !== "agent");
+    if (els.orRulesModeHint) {
+      els.orRulesModeHint.innerHTML =
+        nextMode === "agent"
+          ? "Действуют <strong>только</strong> для прямого OpenRouter-агента (<code>openrouter:*</code>) в чатах и проектах. Полностью изолированы от MCP-правил перевода."
+          : "Действуют <strong>только</strong> для MCP-шлюза <code>hub_openrouter</code> (второе мнение / консилиум): агент видит их в скилле перед вызовом, а сервер добавляет их в <code>system</code> каждого MCP-запроса.";
+    }
+    updateOpenRouterFormDirtyAndCounter();
   }
 
   function updateOpenRouterFormDirtyAndCounter() {
@@ -37513,23 +40249,32 @@
     const orState = state.openrouter;
     const cfg = orState.config || {};
     const rulesTrimmed = normalizeRulesText(els.orRulesTextarea.value || "");
-    const bytesUsed = computeUtf8Bytes(rulesTrimmed);
+    const agentRulesTrimmed = normalizeRulesText(
+      (els.orAgentRulesTextarea && els.orAgentRulesTextarea.value) || ""
+    );
+    const mcpBytesUsed = computeUtf8Bytes(rulesTrimmed);
+    const agentBytesUsed = computeUtf8Bytes(agentRulesTrimmed);
     const maxBytes = Number(orState.maxRulesBytes) || 12000;
     const maxKb = Math.round(maxBytes / 1000);
+    const activeIsAgent = orState.rulesMode === "agent";
+    const activeText = activeIsAgent ? agentRulesTrimmed : rulesTrimmed;
+    const activeBytes = activeIsAgent ? agentBytesUsed : mcpBytesUsed;
+    const overLimit = mcpBytesUsed > maxBytes || agentBytesUsed > maxBytes;
+
     const usedKbStr =
-      bytesUsed === 0
+      activeBytes === 0
         ? "0"
-        : bytesUsed < 100
+        : activeBytes < 100
           ? "0.1"
-          : (bytesUsed / 1000).toFixed(1).replace(/\.0$/, "");
+          : (activeBytes / 1000).toFixed(1).replace(/\.0$/, "");
 
     if (els.orRulesCounter) {
-      els.orRulesCounter.textContent = `${rulesTrimmed.length.toLocaleString("ru-RU")} симв. · ${usedKbStr} / ${maxKb} КБ`;
+      els.orRulesCounter.textContent = `${activeText.length.toLocaleString("ru-RU")} симв. · ${usedKbStr} / ${maxKb} КБ`;
       els.orRulesCounter.classList.toggle(
         "is-warn",
-        bytesUsed >= maxBytes * 0.82 && bytesUsed <= maxBytes
+        activeBytes >= maxBytes * 0.82 && activeBytes <= maxBytes
       );
-      els.orRulesCounter.classList.toggle("is-over", bytesUsed > maxBytes);
+      els.orRulesCounter.classList.toggle("is-over", activeBytes > maxBytes);
     }
 
     const modelDraft = String((els.orDefaultModelInput && els.orDefaultModelInput.value) || "").trim();
@@ -37566,6 +40311,7 @@
     }
 
     const savedRules = normalizeRulesText(cfg.custom_rules || "");
+    const savedAgentRules = normalizeRulesText(cfg.agent_rules || "");
     const savedModel = String(cfg.default_model || "").trim();
     const savedMaxPrice = Math.max(0, Number(cfg.max_price_per_m || 0));
     const savedDaily = Math.max(0, Number(cfg.daily_spend_limit_usd || 0));
@@ -37576,19 +40322,20 @@
     const isDirty =
       keyTyped ||
       rulesTrimmed !== savedRules ||
+      agentRulesTrimmed !== savedAgentRules ||
       modelDraft !== savedModel ||
       Math.abs(maxPriceDraft - savedMaxPrice) > 1e-6 ||
       Math.abs(dailyDraft - savedDaily) > 1e-6 ||
       smartEnabledDraft !== savedSmartEnabled ||
       smartModelDraft !== savedSmartModel;
 
-    const disableSave = Boolean(orState.saving || bytesUsed > maxBytes);
+    const disableSave = Boolean(orState.saving || overLimit);
     if (els.orSaveConfigBtn) els.orSaveConfigBtn.disabled = disableSave;
     if (els.orSaveBottomBtn) els.orSaveBottomBtn.disabled = disableSave;
 
     if (els.orSaveStatusHint) {
       els.orSaveStatusHint.classList.remove("is-active", "is-dirty");
-      if (bytesUsed > maxBytes) {
+      if (overLimit) {
         els.orSaveStatusHint.textContent = `Превышен лимит ${maxKb} КБ — сократите правила`;
         els.orSaveStatusHint.classList.add("is-dirty");
       } else if (orState.saving) {
@@ -37597,7 +40344,7 @@
         els.orSaveStatusHint.textContent = "Есть несохранённые изменения";
         els.orSaveStatusHint.classList.add("is-dirty");
       } else if (cfg.has_key && cfg.is_enabled) {
-        els.orSaveStatusHint.textContent = "MCP-шлюз и правила активны во всех режимах";
+        els.orSaveStatusHint.textContent = "MCP-шлюз, прямой агент и правила активны";
         els.orSaveStatusHint.classList.add("is-active");
       } else if (cfg.has_key) {
         els.orSaveStatusHint.textContent = "Ключ сохранён · мост сейчас на паузе";
@@ -37862,6 +40609,9 @@
       if (els.orRulesTextarea) {
         els.orRulesTextarea.value = cfg.custom_rules || "";
       }
+      if (els.orAgentRulesTextarea) {
+        els.orAgentRulesTextarea.value = cfg.agent_rules || "";
+      }
     }
 
     // Smart Outline Titles Card: spend pill & batch regeneration state
@@ -38066,6 +40816,8 @@
               purposeBadgeHtml = `<span class="or-log-purpose-badge" title="Пакетная генерация ИИ-заголовков (${rowItemsCnt} шт.)">🏷 Заголовки ×${rowItemsCnt}</span>`;
             } else if (rowPurpose === "mcp_council") {
               purposeBadgeHtml = `<span class="or-log-purpose-badge" title="Параллельный консилиум моделей">🏛 Консилиум</span>`;
+            } else if (rowPurpose === "agent_turn") {
+              purposeBadgeHtml = `<span class="or-log-purpose-badge is-agent" title="Прямой ход нативного OpenRouter-агента">🤖 Агент</span>`;
             }
 
             const detailsHtml = expanded
@@ -38171,12 +40923,256 @@
     }
   }
 
+  function getPinnedOpenRouterModelsList() {
+    const orState = state.openrouter || {};
+    if (orState.config && Array.isArray(orState.config.pinned_models)) {
+      return orState.config.pinned_models.slice();
+    }
+    if (orState.summary && Array.isArray(orState.summary.pinned_models)) {
+      return orState.summary.pinned_models.slice();
+    }
+    return [];
+  }
+
+  function renderOpenRouterCatalogTable() {
+    if (!els.orCatalogBody) return;
+    const orState = state.openrouter;
+    const items = Array.isArray(orState.catalogItems) ? orState.catalogItems : [];
+    const pinnedSet = new Set(
+      getPinnedOpenRouterModelsList().map((s) => String(s || "").trim().toLowerCase())
+    );
+
+    if (els.orCatalogCountBadge) {
+      if (orState.catalogLoading) {
+        els.orCatalogCountBadge.textContent = "Загрузка каталога…";
+      } else {
+        const total = Number(orState.catalogTotalMatched || items.length);
+        els.orCatalogCountBadge.textContent =
+          total > items.length
+            ? `Показано ${items.length} из ${total}`
+            : `Найдено: ${total}`;
+      }
+    }
+
+    if (els.orCatalogFiltersBar) {
+      els.orCatalogFiltersBar.querySelectorAll("[data-or-filter]").forEach((btn) => {
+        const fk = btn.dataset.orFilter;
+        const on = Boolean(orState.catalogFilters && orState.catalogFilters[fk]);
+        btn.classList.toggle("is-active", on);
+        btn.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+    }
+
+    if (els.orCatalogEmpty) {
+      els.orCatalogEmpty.classList.toggle("hidden", orState.catalogLoading || items.length > 0);
+    }
+
+    if (items.length === 0) {
+      els.orCatalogBody.innerHTML = orState.catalogLoading
+        ? `<tr><td colspan="7" class="col-center" style="padding:18px;color:var(--text-muted);">Загрузка актуальных моделей и цен OpenRouter…</td></tr>`
+        : "";
+      return;
+    }
+
+    const useLabel = orState.catalogTarget === "handoff" ? "В задачу" : "В чат";
+    els.orCatalogBody.innerHTML = items
+      .map((m) => {
+        const mid = String(m.id || "");
+        const midLow = mid.toLowerCase();
+        const isPinned = pinnedSet.has(midLow);
+        const dispName = humanizeModelId(`openrouter:${mid}`);
+        const ctxStr = formatOpenRouterContextShort(m.context_length);
+        const inCell = m.is_free
+          ? `<span class="or-cat-price-free">FREE</span>`
+          : m.is_dynamic_pricing
+            ? "Авто"
+            : escapeHtml(formatOpenRouterPriceNumber(m.prompt_price_per_m));
+        const outCell = m.is_free
+          ? `<span class="or-cat-price-free">FREE</span>`
+          : m.is_dynamic_pricing
+            ? "Авто"
+            : escapeHtml(formatOpenRouterPriceNumber(m.completion_price_per_m));
+
+        const tags = [];
+        if (m.supports_tools) {
+          tags.push(`<span class="or-cat-tag" title="Поддерживает агентские инструменты (Tools / Function Calling)">🛠</span>`);
+        }
+        if (m.supports_reasoning) {
+          tags.push(`<span class="or-cat-tag" title="Поддерживает рассуждения (Thinking / Reasoning)">🧠</span>`);
+        }
+        if (!m.is_moderated) {
+          tags.push(`<span class="or-cat-tag" title="Провайдер без внешней премодерации">🔓</span>`);
+        }
+        if (m.is_free) {
+          tags.push(`<span class="or-cat-tag" title="Бесплатный тариф ($0 / 1M)">🎁</span>`);
+        }
+        const tagsHtml = tags.length
+          ? `<span class="or-cat-tags">${tags.join("")}</span>`
+          : `<span style="color:var(--text-muted)">—</span>`;
+
+        return `
+          <tr>
+            <td class="col-center" data-label="Избранное">
+              <button type="button" class="or-star-btn${isPinned ? " is-pinned" : ""}" data-or-toggle-pin="${escapeHtml(mid)}" title="${isPinned ? "Убрать из быстрого меню чата" : "Закрепить в быстром меню чата"}" aria-pressed="${isPinned ? "true" : "false"}">${isPinned ? "★" : "☆"}</button>
+            </td>
+            <td class="col-model-cell" data-label="Модель">
+              <span class="or-cat-model-name">${escapeHtml(dispName)}</span>
+              <code class="or-cat-model-slug">${escapeHtml(mid)}</code>
+            </td>
+            <td class="col-center" data-label="Контекст">${escapeHtml(ctxStr)}</td>
+            <td class="col-center" data-label="Вход $/1M">${inCell}</td>
+            <td class="col-center" data-label="Выход $/1M">${outCell}</td>
+            <td class="col-center" data-label="Метки">${tagsHtml}</td>
+            <td class="col-center" data-label="Действие">
+              <button type="button" class="or-cat-use-btn" data-or-use-model="${escapeHtml(mid)}">${escapeHtml(useLabel)}</button>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+  }
+
+  async function loadOpenRouterCatalog({ refresh = false } = {}) {
+    const orState = state.openrouter;
+    const params = new URLSearchParams();
+    if (orState.catalogQuery) params.set("q", orState.catalogQuery);
+    params.set("limit", "60");
+    params.set("sort", orState.catalogSort || "popular");
+    if (refresh) params.set("refresh", "true");
+    const f = orState.catalogFilters || {};
+    if (f.tools) params.set("tools_only", "true");
+    if (f.unmoderated) params.set("unmoderated_only", "true");
+    if (f.reasoning) params.set("reasoning_only", "true");
+    if (f.free) params.set("free_only", "true");
+    if (f.pinned) params.set("pinned_only", "true");
+
+    orState.catalogLoading = true;
+    renderOpenRouterCatalogTable();
+    try {
+      const data = await apiFetch(`/api/openrouter/models?${params.toString()}`);
+      const list = Array.isArray(data && data.models) ? data.models : [];
+      orState.catalogItems = list;
+      orState.catalogTotalMatched = Number((data && data.total_matched) || list.length);
+      orState.catalogLoadedOnce = true;
+      for (const item of list) {
+        if (item && item.id) {
+          orState.catalogById[String(item.id).toLowerCase()] = item;
+        }
+      }
+      if (Array.isArray(data && data.pinned_models)) {
+        if (!orState.config) orState.config = {};
+        orState.config.pinned_models = data.pinned_models.slice();
+      }
+    } catch (err) {
+      showToast(`Ошибка загрузки каталога OpenRouter: ${err.message}`);
+    } finally {
+      orState.catalogLoading = false;
+      renderOpenRouterCatalogTable();
+    }
+  }
+
+  function scheduleOpenRouterCatalogSearch() {
+    const orState = state.openrouter;
+    if (orState.catalogTimer) clearTimeout(orState.catalogTimer);
+    orState.catalogTimer = setTimeout(() => {
+      orState.catalogTimer = null;
+      loadOpenRouterCatalog({ refresh: false });
+    }, 200);
+  }
+
+  async function togglePinOpenRouterModel(modelSlug) {
+    const clean = String(modelSlug || "").trim();
+    if (!clean) return;
+    const cur = getPinnedOpenRouterModelsList();
+    const cleanLow = clean.toLowerCase();
+    const existsIdx = cur.findIndex((s) => String(s || "").trim().toLowerCase() === cleanLow);
+    let nextPinned;
+    let added = false;
+    if (existsIdx >= 0) {
+      nextPinned = cur.filter((_, i) => i !== existsIdx);
+    } else {
+      if (cur.length >= 24) {
+        showToast("В избранном OpenRouter может быть максимум 24 модели");
+        return;
+      }
+      nextPinned = [...cur, clean];
+      added = true;
+    }
+
+    if (!state.openrouter.config) state.openrouter.config = {};
+    state.openrouter.config.pinned_models = nextPinned.slice();
+    state.openrouter.config.pinned_customized = true;
+    renderOpenRouterCatalogTable();
+
+    try {
+      const res = await apiFetch("/api/openrouter/config", {
+        method: "PUT",
+        body: JSON.stringify({ pinned_models: nextPinned }),
+      });
+      applyOpenRouterPayloadToState(res, { syncInputs: false });
+      if (state.openrouter.catalogFilters && state.openrouter.catalogFilters.pinned) {
+        loadOpenRouterCatalog({ refresh: false });
+      } else {
+        renderOpenRouterCatalogTable();
+      }
+      showToast(
+        added
+          ? `★ ${clean} добавлена в быстрый список чата`
+          : `☆ ${clean} убрана из быстрого списка`
+      );
+    } catch (err) {
+      showToast(`Ошибка сохранения избранного: ${err.message}`);
+      loadOpenRouterState(false, { syncInputs: false });
+    }
+  }
+
+  function applyOpenRouterModelFromCatalog(modelSlug) {
+    const clean = String(modelSlug || "").trim();
+    if (!clean) return;
+    const orState = state.openrouter;
+    const cfg = orState.config || {};
+    const sum = orState.summary || {};
+    const keyReady = Boolean((cfg.has_key && cfg.is_enabled) || (sum.has_key && sum.is_enabled));
+    if (!keyReady) {
+      showToast("Сначала подключите и включите API-ключ OpenRouter во вкладке «Ключ, правила и защита»");
+      switchOpenRouterTab("config");
+      return;
+    }
+    const meta = findOpenRouterModelMeta(clean);
+    const supportsR = !meta || meta.supports_reasoning !== false;
+    const eff = supportsR ? orState.preferredEffort || "auto" : "auto";
+    const fullModelId = buildOpenRouterModelId(clean, eff);
+
+    if (orState.catalogTarget === "handoff") {
+      state.sendToCode.selectedModel = fullModelId;
+      state.sendToCode.userPickedModel = true;
+      state.sendToCode.autoPickedByAdvisor = false;
+      syncHandoffModelPickerUI();
+      renderHandoffAdvisorSlot();
+      if (els.openrouterModal) els.openrouterModal.classList.add("hidden");
+      showToast(`Для задачи выбрана модель ${humanizeModelId(fullModelId)}`);
+      orState.catalogTarget = "chat";
+      return;
+    }
+
+    selectModelFromPicker(fullModelId);
+    if (els.openrouterModal) els.openrouterModal.classList.add("hidden");
+    showToast(`Выбрана модель OpenRouter: ${humanizeModelId(fullModelId)}`);
+  }
+
   async function openOpenRouterModal(initialTab = "config") {
     if (!els.openrouterModal) return;
+    if (initialTab !== "catalog") {
+      state.openrouter.catalogTarget = "chat";
+    }
     switchOpenRouterTab(initialTab);
+    switchOpenRouterRulesMode(state.openrouter.rulesMode || "mcp");
     renderOpenRouterModal({ syncInputs: !state.openrouter.loadedOnce });
     els.openrouterModal.classList.remove("hidden");
     await loadOpenRouterState(false, { syncInputs: true });
+    if (state.openrouter.activeTab === "catalog") {
+      renderOpenRouterCatalogTable();
+    }
   }
 
   async function saveOpenRouterConfig() {
@@ -38196,9 +41192,16 @@
     const rulesTrimmed = normalizeRulesText(
       (els.orRulesTextarea && els.orRulesTextarea.value) || ""
     );
+    const agentRulesTrimmed = normalizeRulesText(
+      (els.orAgentRulesTextarea && els.orAgentRulesTextarea.value) || ""
+    );
     const maxBytes = Number(orState.maxRulesBytes) || 12000;
     if (computeUtf8Bytes(rulesTrimmed) > maxBytes) {
-      showToast(`Правила OpenRouter превышают лимит ${Math.round(maxBytes / 1000)} КБ`);
+      showToast(`Правила MCP OpenRouter превышают лимит ${Math.round(maxBytes / 1000)} КБ`);
+      return;
+    }
+    if (computeUtf8Bytes(agentRulesTrimmed) > maxBytes) {
+      showToast(`Правила прямого агента OpenRouter превышают лимит ${Math.round(maxBytes / 1000)} КБ`);
       return;
     }
 
@@ -38217,6 +41220,7 @@
       max_price_per_m: maxPrice,
       daily_spend_limit_usd: dailyLimit,
       custom_rules: rulesTrimmed,
+      agent_rules: agentRulesTrimmed,
       smart_titles_enabled: smartTitlesEnabled,
       smart_titles_model: smartTitlesModel,
     };
@@ -38237,7 +41241,7 @@
       applyOpenRouterPayloadToState(res, { syncInputs: true });
       showToast(
         rawKey
-          ? "Ключ OpenRouter проверен, зашифрован и подключён к вашему MCP-шлюзу"
+          ? "Ключ OpenRouter проверен, зашифрован и подключён (MCP + прямой агент)"
           : "Настройки и правила OpenRouter сохранены"
       );
     } catch (err) {
@@ -40059,7 +43063,7 @@
       els.ctxProjSettingsBtn.classList.toggle("hidden", !isAdminUser());
     }
     if (els.ctxProjEnvBtn) {
-      els.ctxProjEnvBtn.classList.toggle("hidden", !isAdminUser());
+      els.ctxProjEnvBtn.classList.toggle("hidden", !canUserViewProjectEnv(projName));
     }
     if (els.ctxProjHostServicesBtn) {
       const canProcCtx = canUserManageProjectProcesses(projName);
@@ -40638,12 +43642,131 @@ class HubPcm16Processor extends AudioWorkletProcessor {
 registerProcessor("hub-pcm16-proc", HubPcm16Processor);
 `;
 
+  function computeMobilePromptMaxHeight(vvH) {
+    const baseMaxH = Math.max(58, Math.min(128, Math.floor(vvH * 0.24)));
+    const ws =
+      typeof document !== "undefined" && typeof document.querySelector === "function"
+        ? document.querySelector("main.workspace")
+        : null;
+    const compSec = els.composerSection;
+    const inputEl = els.promptInput;
+    if (!ws || !compSec || !inputEl || typeof getComputedStyle !== "function") {
+      return baseMaxH;
+    }
+
+    let siblingChromeH = 0;
+    const wsChildren = ws.children ? Array.from(ws.children) : [];
+    for (const child of wsChildren) {
+      if (child === els.messagesContainer || child === compSec) continue;
+      if (child.classList && child.classList.contains("hidden")) continue;
+      const st = getComputedStyle(child);
+      if (!st || st.display === "none") continue;
+      if (st.position === "absolute" || st.position === "fixed") continue;
+      const rectH =
+        typeof child.getBoundingClientRect === "function"
+          ? child.getBoundingClientRect().height
+          : Number(child.offsetHeight) || 0;
+      if (rectH <= 0) continue;
+      siblingChromeH += rectH + (parseFloat(st.marginTop) || 0) + (parseFloat(st.marginBottom) || 0);
+    }
+
+    const curInputH =
+      typeof inputEl.getBoundingClientRect === "function"
+        ? inputEl.getBoundingClientRect().height
+        : Number(inputEl.offsetHeight) || 0;
+    const compSt = getComputedStyle(compSec);
+    let compTotalH =
+      (parseFloat(compSt && compSt.paddingTop) || 0) +
+      (parseFloat(compSt && compSt.paddingBottom) || 0);
+    const compChildren = compSec.children ? Array.from(compSec.children) : [];
+    for (const child of compChildren) {
+      if (child.classList && child.classList.contains("hidden")) continue;
+      const cst = getComputedStyle(child);
+      if (!cst || cst.display === "none") continue;
+      if (cst.position === "absolute" || cst.position === "fixed") continue;
+      const ch =
+        typeof child.getBoundingClientRect === "function"
+          ? child.getBoundingClientRect().height
+          : Number(child.offsetHeight) || 0;
+      if (ch <= 0) continue;
+      compTotalH += ch + (parseFloat(cst.marginTop) || 0) + (parseFloat(cst.marginBottom) || 0);
+    }
+    const composerChromeH = Math.max(0, compTotalH - curInputH);
+
+    const wsRectH =
+      typeof ws.getBoundingClientRect === "function" ? ws.getBoundingClientRect().height : 0;
+    const wsHeight = wsRectH > 0 ? wsRectH : vvH;
+    const minMessagesFloor = 68;
+    const maxComposerBudget = Math.min(
+      Math.max(0, wsHeight - siblingChromeH - minMessagesFloor),
+      Math.floor(vvH * 0.54),
+      Math.max(0, vvH - 144)
+    );
+    const availForPrompt = Math.floor(maxComposerBudget - composerChromeH - 2);
+    if (!Number.isFinite(availForPrompt) || availForPrompt >= baseMaxH) {
+      return baseMaxH;
+    }
+    return Math.max(28, availForPrompt);
+  }
+
+  let promptResizeRaf = 0;
+  let promptResizeEmptyMinimal = false;
+  let promptResizeLastMinHeight = "";
+  let promptResizeLastVpKey = "";
+
   function resizePromptInput() {
+    if (!els.promptInput) return;
+    if (promptResizeRaf && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(promptResizeRaf);
+      promptResizeRaf = 0;
+    }
+    const vvH =
+      (typeof window !== "undefined" &&
+        window.visualViewport &&
+        window.visualViewport.height > 0 &&
+        window.visualViewport.height) ||
+      (typeof window !== "undefined" && window.innerHeight) ||
+      800;
+    const isMobileW = typeof window !== "undefined" && window.innerWidth <= 768;
+    const vpKey = `${isMobileW ? "m" : "d"}:${Math.round(vvH)}`;
+    const isEmpty = !String(els.promptInput.value || "");
+    if (
+      isEmpty &&
+      promptResizeEmptyMinimal &&
+      promptResizeLastVpKey === vpKey &&
+      els.promptInput.style.height === promptResizeLastMinHeight &&
+      els.promptInput.style.overflowY === "hidden"
+    ) {
+      return;
+    }
     els.promptInput.style.height = "auto";
-    const sh = els.promptInput.scrollHeight;
-    const maxH = window.innerWidth <= 768 ? 156 : 200;
-    els.promptInput.style.height = Math.min(sh, maxH) + "px";
-    els.promptInput.style.overflowY = sh > maxH ? "auto" : "hidden";
+    const sh = Number(els.promptInput.scrollHeight) || 0;
+    const maxH = isMobileW ? computeMobilePromptMaxHeight(vvH) : 200;
+    const nextHeight = sh > 0 ? Math.min(sh, maxH) + "px" : "";
+    if (sh > 0) {
+      els.promptInput.style.height = nextHeight;
+    }
+    const nextOverflow = sh > maxH ? "auto" : "hidden";
+    els.promptInput.style.overflowY = nextOverflow;
+    promptResizeLastVpKey = vpKey;
+    promptResizeEmptyMinimal = Boolean(isEmpty && nextOverflow === "hidden" && sh > 0 && sh <= 48);
+    promptResizeLastMinHeight = promptResizeEmptyMinimal ? nextHeight : "";
+  }
+
+  function scheduleResizePromptInput() {
+    const skipAutoInit = Boolean(
+      (typeof window !== "undefined" && window.__AGY_SKIP_AUTO_INIT__) ||
+        (typeof globalThis !== "undefined" && globalThis.__AGY_SKIP_AUTO_INIT__)
+    );
+    if (skipAutoInit || typeof requestAnimationFrame !== "function") {
+      resizePromptInput();
+      return;
+    }
+    if (promptResizeRaf) return;
+    promptResizeRaf = requestAnimationFrame(() => {
+      promptResizeRaf = 0;
+      resizePromptInput();
+    });
   }
 
   function joinPromptWithSpeech(prefix, spoken, suffix) {
@@ -43133,32 +46256,39 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
     }
   }
 
-  // ===================== LIVE VOICE CALL ENGINE (v=70) =====================
-  const LIVE_TURBO_MODEL_OPTIONS = [
-    { id: "gemini-3.8-flash-low", label: "⚡ Flash 3.8 Low" },
-    { id: "gemini-4-carbon-low", label: "🧠 Carbon 4 Low" },
-    { id: "claude-sonnet-5-5-low", label: "🎭 Sonnet 5.5 Low" },
-    { id: "codex:gpt-5.4-mini@low", label: "⚡ GPT-5.4 Mini Low" },
-    { id: "codex:gpt-5.4@low", label: "💬 GPT-5.4 Low" },
-    { id: "codex:gpt-5.3-codex@medium", label: "🛠 Codex 5.3 Medium" },
+  // ===================== UNIFIED CHATGPT VOICE ENGINE (OpenAI Speech-to-Speech, v=175) =====================
+  const LIVE_CHATGPT_MODEL_OPTIONS = [
+    { id: "chatgpt_voice", label: "🎙️ ChatGPT Voice" },
+    { id: "chatgpt_voice_mini", label: "⚡ ChatGPT Voice Mini" },
   ];
-  const LIVE_VOICE_OPTIONS_RU = [
-    { id: "ru-RU-DmitryNeural", label: "🗣 Дмитрий" },
-    { id: "ru-RU-SvetlanaNeural", label: "🗣 Светлана" },
+  const LIVE_CHATGPT_VOICES = [
+    { id: "marin", label: "🗣 Marin" },
+    { id: "cedar", label: "🗣 Cedar" },
+    { id: "ash", label: "🗣 Ash" },
+    { id: "coral", label: "🗣 Coral" },
+    { id: "sage", label: "🗣 Sage" },
+    { id: "verse", label: "🗣 Verse" },
+    { id: "shimmer", label: "🗣 Shimmer" },
+    { id: "alloy", label: "🗣 Alloy" },
   ];
-  const LIVE_VOICE_OPTIONS_EN = [
-    { id: "en-US-AndrewMultilingualNeural", label: "🗣 Andrew" },
-    { id: "en-US-AvaMultilingualNeural", label: "🗣 Ava" },
-  ];
-  const LIVE_RATE_STEPS = ["1.0", "1.15", "1.3"];
-  const LIVE_STOP_COMMANDS = new Set([
-    "заверши звонок",
-    "закончи звонок",
-    "останови голосовой режим",
-    "выключи голосовой режим",
-    "конец связи",
-  ]);
   const LIVE_WAVE_BAR_COUNT = 26;
+
+  function normalizeChatGptVoiceTier(modelId) {
+    const clean = String(modelId || "").trim().toLowerCase();
+    return clean === "chatgpt_voice_mini" ? "chatgpt_voice_mini" : "chatgpt_voice";
+  }
+
+  function normalizeChatGptVoiceId(voiceId) {
+    const clean = String(voiceId || "").trim().toLowerCase();
+    const hit = LIVE_CHATGPT_VOICES.find((v) => v.id === clean);
+    return hit ? hit.id : "marin";
+  }
+
+  function getActiveChatGptVoiceId() {
+    const lc = state.liveCall;
+    const nc = (lc && lc.nativeCapabilities) || {};
+    return normalizeChatGptVoiceId(lc.voiceId || nc.openaiVoice || "marin");
+  }
 
   function getLiveVoicePrefKey(suffix) {
     return `agy_hub_live_${suffix}_${getRadarUserKey()}`;
@@ -43172,71 +46302,301 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
     try {
       const savedModel = localStorage.getItem(getLiveVoicePrefKey("model"));
       const savedVoice = localStorage.getItem(getLiveVoicePrefKey("voice"));
-      const savedRate = localStorage.getItem(getLiveVoicePrefKey("rate"));
-      if (savedModel) lc.turboModel = savedModel;
-      if (savedVoice) lc.ttsVoice = savedVoice;
-      else lc.ttsVoice = state.voice.lang === "en" ? "en-US-AndrewMultilingualNeural" : "ru-RU-DmitryNeural";
-      if (savedRate && LIVE_RATE_STEPS.includes(savedRate)) lc.ttsRate = savedRate;
-      else lc.ttsRate = "1.15";
-    } catch {}
+      lc.turboModel = normalizeChatGptVoiceTier(savedModel);
+      if (savedVoice) {
+        const normV = normalizeChatGptVoiceId(savedVoice);
+        lc.voiceId = normV;
+        if (lc.nativeCapabilities) lc.nativeCapabilities.openaiVoice = normV;
+      } else {
+        lc.voiceId = normalizeChatGptVoiceId(
+          (lc.nativeCapabilities && lc.nativeCapabilities.openaiVoice) || "marin"
+        );
+      }
+    } catch {
+      lc.turboModel = "chatgpt_voice";
+      lc.voiceId = "marin";
+    }
   }
 
   function saveLiveVoicePrefsForUser() {
     const lc = state.liveCall;
     try {
-      localStorage.setItem(getLiveVoicePrefKey("model"), lc.turboModel || "gemini-3.8-flash-low");
-      localStorage.setItem(getLiveVoicePrefKey("voice"), lc.ttsVoice || "ru-RU-DmitryNeural");
-      localStorage.setItem(getLiveVoicePrefKey("rate"), lc.ttsRate || "1.15");
+      localStorage.setItem(getLiveVoicePrefKey("model"), normalizeChatGptVoiceTier(lc.turboModel));
+      localStorage.setItem(getLiveVoicePrefKey("voice"), getActiveChatGptVoiceId());
     } catch {}
   }
 
-  function getActiveLiveVoiceCandidates() {
-    return state.voice.lang === "en" ? LIVE_VOICE_OPTIONS_EN : LIVE_VOICE_OPTIONS_RU;
+  function applyLiveCapabilitiesPayload(data) {
+    const lc = state.liveCall;
+    const nc = lc.nativeCapabilities;
+    if (!data || typeof data !== "object") return;
+    const contours = data.contours || {};
+    const cfg = data.native_config || null;
+    nc.loaded = true;
+    nc.openaiRealtime = Boolean(contours.openai_realtime);
+    nc.openrouterAudio = Boolean(contours.openrouter_audio || (cfg && cfg.has_openrouter_fallback));
+    nc.voiceReady = Boolean(
+      data.voice_ready !== undefined ? data.voice_ready : nc.openaiRealtime || nc.openrouterAudio
+    );
+    nc.activeTransport = String(
+      data.active_transport ||
+        (nc.openaiRealtime ? "openai_realtime" : nc.openrouterAudio ? "openrouter_audio" : "none")
+    );
+    if (cfg && typeof cfg === "object") {
+      nc.config = cfg;
+      if (cfg.openai_voice) {
+        const normV = normalizeChatGptVoiceId(cfg.openai_voice);
+        nc.openaiVoice = normV;
+        lc.voiceId = normV;
+      }
+    }
+    if (Array.isArray(data.voices) && data.voices.length > 0) {
+      nc.openaiVoices = data.voices.map((v) => String(v).toLowerCase());
+    } else if (
+      data.native_voices &&
+      Array.isArray(data.native_voices.openai) &&
+      data.native_voices.openai.length > 0
+    ) {
+      nc.openaiVoices = data.native_voices.openai.map((v) => String(v).toLowerCase());
+    }
+    populateLiveVoiceModelSelect();
+    syncLiveVoiceControlsUI();
+    if (cfg) {
+      renderNativeAudioSettingsCard(cfg);
+    }
+  }
+
+  async function loadLiveVoiceCapabilities({ silent = true } = {}) {
+    if (!state.token) return null;
+    try {
+      const data = await apiFetch("/api/voice/live-capabilities");
+      applyLiveCapabilitiesPayload(data);
+      return data;
+    } catch (err) {
+      if (!silent) {
+        showToast(`Не удалось загрузить параметры ChatGPT Voice: ${(err && err.message) || "сбой"}`);
+      }
+      return null;
+    }
+  }
+
+  function renderNativeAudioSettingsCard(cfg) {
+    const lc = state.liveCall;
+    const nc = lc.nativeCapabilities;
+    if (cfg && typeof cfg === "object") {
+      nc.config = cfg;
+      const enabled = cfg.is_enabled !== false;
+      nc.openaiRealtime = Boolean(enabled && cfg.has_openai_key);
+      if (cfg.has_openrouter_fallback !== undefined) {
+        nc.openrouterAudio = Boolean(cfg.has_openrouter_fallback);
+      }
+      nc.voiceReady = Boolean(nc.openaiRealtime || nc.openrouterAudio);
+      nc.activeTransport = nc.openaiRealtime
+        ? "openai_realtime"
+        : nc.openrouterAudio
+          ? "openrouter_audio"
+          : "none";
+      if (cfg.openai_voice) {
+        const normV = normalizeChatGptVoiceId(cfg.openai_voice);
+        nc.openaiVoice = normV;
+        lc.voiceId = normV;
+      }
+    }
+    const c = (cfg && typeof cfg === "object" ? cfg : nc.config) || {};
+    const hasOpenAi = Boolean(c.is_enabled !== false && c.has_openai_key);
+    const hasOpenRouter = Boolean(
+      c.has_openrouter_fallback !== undefined ? c.has_openrouter_fallback : nc.openrouterAudio
+    );
+
+    if (els.nativeAudioStatusBadge) {
+      let badgeText = "Не настроен";
+      let isOk = false;
+      if (hasOpenAi) {
+        badgeText = "OpenAI Realtime (прямой)";
+        isOk = true;
+      } else if (hasOpenRouter) {
+        badgeText = "Готов (через OpenRouter)";
+        isOk = true;
+      }
+      els.nativeAudioStatusBadge.textContent = badgeText;
+      els.nativeAudioStatusBadge.classList.toggle("is-muted", !isOk);
+      els.nativeAudioStatusBadge.classList.toggle("is-ok", isOk);
+    }
+    if (els.nativeOpenaiMaskPill) {
+      const oMask = String(c.openai_key_mask || "");
+      const oLabel = oMask
+        ? c.using_server_openai_env
+          ? `${oMask} · .env`
+          : oMask
+        : "Не задан";
+      els.nativeOpenaiMaskPill.textContent = oLabel;
+      els.nativeOpenaiMaskPill.classList.toggle("is-muted", !oMask);
+      els.nativeOpenaiMaskPill.classList.toggle("is-ok", Boolean(oMask));
+    }
+    if (els.nativeOpenaiVoiceSelect) {
+      els.nativeOpenaiVoiceSelect.value = normalizeChatGptVoiceId(c.openai_voice || nc.openaiVoice || "marin");
+    }
+    if (els.clearNativeOpenaiKeyBtn) {
+      els.clearNativeOpenaiKeyBtn.disabled = !c.has_personal_openai_key;
+    }
+  }
+
+  function setNativeAudioStatusHint(text, kind = "") {
+    if (!els.nativeAudioStatusHint) return;
+    els.nativeAudioStatusHint.textContent = String(text || "");
+    els.nativeAudioStatusHint.classList.toggle("is-ok", kind === "ok");
+    els.nativeAudioStatusHint.classList.toggle("is-error", kind === "error");
+  }
+
+  async function loadNativeAudioSettingsConfig() {
+    if (!state.token) return null;
+    try {
+      const data = await apiFetch("/api/voice/native-config");
+      const cfg = (data && data.config) || data;
+      renderNativeAudioSettingsCard(cfg);
+      populateLiveVoiceModelSelect();
+      syncLiveVoiceControlsUI();
+      return cfg;
+    } catch {
+      return null;
+    }
+  }
+
+  async function saveNativeAudioSettingsConfig(extraPayload = null) {
+    if (!state.token) return null;
+    const payload = extraPayload
+      ? { ...extraPayload }
+      : {
+          openai_voice: els.nativeOpenaiVoiceSelect ? els.nativeOpenaiVoiceSelect.value : undefined,
+        };
+    if (!extraPayload) {
+      const rawO = els.nativeOpenaiKeyInput ? els.nativeOpenaiKeyInput.value.trim() : "";
+      if (rawO) payload.openai_api_key = rawO;
+    }
+    if (els.saveNativeAudioConfigBtn) els.saveNativeAudioConfigBtn.disabled = true;
+    try {
+      const res = await apiFetch("/api/voice/native-config", {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+      const cfg = (res && res.config) || res;
+      if (!extraPayload && els.nativeOpenaiKeyInput) {
+        els.nativeOpenaiKeyInput.value = "";
+      }
+      renderNativeAudioSettingsCard(cfg);
+      saveLiveVoicePrefsForUser();
+      populateLiveVoiceModelSelect();
+      syncLiveVoiceControlsUI();
+      setNativeAudioStatusHint("Настройки ChatGPT Voice сохранены", "ok");
+      return cfg;
+    } catch (err) {
+      const msg = (err && err.message) || "Не удалось сохранить настройки";
+      setNativeAudioStatusHint(msg, "error");
+      showToast(msg);
+      return null;
+    } finally {
+      if (els.saveNativeAudioConfigBtn) els.saveNativeAudioConfigBtn.disabled = false;
+    }
+  }
+
+  async function clearNativeAudioProviderKey() {
+    const cfg = await saveNativeAudioSettingsConfig({ clear_openai_key: true });
+    if (cfg) {
+      setNativeAudioStatusHint("Личный ключ OpenAI удалён", "ok");
+    }
+  }
+
+  async function testNativeAudioProvider() {
+    if (!state.token) return null;
+    const btn = els.testNativeOpenaiBtn;
+    const inp = els.nativeOpenaiKeyInput;
+    const rawKey = inp ? inp.value.trim() : "";
+    if (btn) btn.disabled = true;
+    setNativeAudioStatusHint("Проверка OpenAI Realtime…", "");
+    try {
+      const res = await apiFetch("/api/voice/native-config/test", {
+        method: "POST",
+        body: JSON.stringify({
+          provider: "openai",
+          api_key: rawKey || undefined,
+        }),
+      });
+      const lat = res && typeof res.latency_ms === "number" ? ` (${res.latency_ms} мс)` : "";
+      const detail = String((res && res.detail) || (res && res.ok ? "Подключено" : "Ошибка"));
+      setNativeAudioStatusHint(`${detail}${lat}`, res && res.ok ? "ok" : "error");
+      return res;
+    } catch (err) {
+      const msg = (err && err.message) || "Ошибка проверки ключа OpenAI";
+      setNativeAudioStatusHint(msg, "error");
+      return null;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function openNativeAudioSettingsShortcut() {
+    await openSettingsModal("ai");
+    const card = els.settingsNativeAudioCard;
+    if (card) {
+      card.classList.remove("is-highlighted");
+      requestAnimationFrame(() => {
+        try {
+          card.scrollIntoView({ behavior: "smooth", block: "center" });
+        } catch {}
+        card.classList.add("is-highlighted");
+        setTimeout(() => {
+          card.classList.remove("is-highlighted");
+        }, 2200);
+      });
+    }
+  }
+
+  function showChatGptVoiceNotConfiguredToast(customMessage = "") {
+    showToast(
+      customMessage || "Подключите OpenRouter или ключ OpenAI для голосового диалога ChatGPT",
+      5500,
+      {
+        label: "Настройки ИИ",
+        tone: "warn",
+        onClick: () => {
+          void openNativeAudioSettingsShortcut();
+        },
+      }
+    );
   }
 
   function populateLiveVoiceModelSelect() {
     if (!els.liveVoiceModelSelect) return;
     loadLiveVoicePrefsForUser();
     const lc = state.liveCall;
-    const availIds = new Set((state.models || []).map((m) => String(m.id || "")));
-    const filtered =
-      availIds.size > 0
-        ? LIVE_TURBO_MODEL_OPTIONS.filter((opt) => availIds.has(opt.id))
-        : LIVE_TURBO_MODEL_OPTIONS.slice();
-
+    lc.turboModel = normalizeChatGptVoiceTier(lc.turboModel);
     els.liveVoiceModelSelect.innerHTML = "";
-    for (const item of filtered) {
+    for (const item of LIVE_CHATGPT_MODEL_OPTIONS) {
       const opt = document.createElement("option");
       opt.value = item.id;
       opt.textContent = item.label;
       els.liveVoiceModelSelect.appendChild(opt);
-    }
-    const chatOpt = document.createElement("option");
-    chatOpt.value = "__chat__";
-    chatOpt.textContent = "📌 Модель чата";
-    els.liveVoiceModelSelect.appendChild(chatOpt);
-
-    const validValues = new Set([...filtered.map((x) => x.id), "__chat__"]);
-    if (!validValues.has(lc.turboModel)) {
-      lc.turboModel = filtered.length > 0 ? filtered[0].id : "__chat__";
     }
     els.liveVoiceModelSelect.value = lc.turboModel;
   }
 
   function syncLiveVoiceControlsUI() {
     const lc = state.liveCall;
-    const voices = getActiveLiveVoiceCandidates();
-    if (!voices.some((v) => v.id === lc.ttsVoice)) {
-      lc.ttsVoice = voices[0].id;
-    }
-    const curVoice = voices.find((v) => v.id === lc.ttsVoice) || voices[0];
+    lc.turboModel = normalizeChatGptVoiceTier(lc.turboModel);
+    const curId = getActiveChatGptVoiceId();
+    const curVoice =
+      LIVE_CHATGPT_VOICES.find((v) => v.id === curId) || LIVE_CHATGPT_VOICES[0];
+
     if (els.liveVoiceVoiceBtn) {
       els.liveVoiceVoiceBtn.textContent = curVoice.label;
-      els.liveVoiceVoiceBtn.title = `Голос ИИ: ${curVoice.label.replace(/^🗣\s*/, "")} (нажмите для смены)`;
+      els.liveVoiceVoiceBtn.title = `Голос ChatGPT Voice: ${curVoice.label.replace(/^🗣\s*/, "")} (нажмите для смены)`;
     }
     if (els.liveVoiceRateBtn) {
-      if (!LIVE_RATE_STEPS.includes(lc.ttsRate)) lc.ttsRate = "1.15";
-      els.liveVoiceRateBtn.textContent = `${lc.ttsRate}×`;
+      els.liveVoiceRateBtn.classList.add("hidden");
+      els.liveVoiceRateBtn.disabled = true;
+    }
+    if (els.liveVoiceFlushBtn) {
+      els.liveVoiceFlushBtn.title = "Завершить реплику и передать ход ChatGPT";
     }
     if (els.liveVoiceModelSelect && els.liveVoiceModelSelect.value !== lc.turboModel) {
       const hasOpt = Array.from(els.liveVoiceModelSelect.options).some(
@@ -43252,30 +46612,149 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
     }
   }
 
-  function resolveEffectiveLiveVoiceModel() {
-    const lc = state.liveCall;
-    const headerModel = (els.modelSelect && els.modelSelect.value) || "gemini-4-carbon-high";
-    if (!lc.turboModel || lc.turboModel === "__chat__") {
-      return headerModel;
+  function parseNativeAudioBinaryFrame(arrayBuffer) {
+    const isAB =
+      arrayBuffer instanceof ArrayBuffer ||
+      Object.prototype.toString.call(arrayBuffer) === "[object ArrayBuffer]";
+    if (!isAB || arrayBuffer.byteLength < 4) {
+      return null;
     }
-    const availIds = new Set((state.models || []).map((m) => String(m.id || "")));
-    if (availIds.size > 0 && !availIds.has(lc.turboModel)) {
-      return headerModel;
+    const view = new DataView(arrayBuffer);
+    if (view.getUint8(0) !== 0x4e || view.getUint8(1) !== 0x41) {
+      return null; // Expect b"NA" magic
     }
-    return lc.turboModel;
+    const turnSeq = view.getUint16(2, false);
+    const sampleCount = Math.floor((arrayBuffer.byteLength - 4) / 2);
+    const samples = new Float32Array(sampleCount);
+    for (let i = 0; i < sampleCount; i++) {
+      const s16 = view.getInt16(4 + i * 2, true);
+      samples[i] = s16 < 0 ? s16 / 32768 : s16 / 32767;
+    }
+    return { turnSeq, samples };
   }
 
-  function rateMultiplierToEdgePct(multStr) {
-    const f = parseFloat(multStr || "1.15");
-    if (!Number.isFinite(f)) return "+15%";
-    const pct = Math.max(-20, Math.min(50, Math.round((f - 1.0) * 100)));
-    return pct >= 0 ? `+${pct}%` : `${pct}%`;
+  function handleNativeAudioBinaryFrame(arrayBuffer) {
+    const lc = state.liveCall;
+    if (!lc.active) return false;
+    const parsed = parseNativeAudioBinaryFrame(arrayBuffer);
+    if (!parsed) return false;
+    if (parsed.turnSeq < (lc.nativeMinTurnSeq || 1)) {
+      return false;
+    }
+    if (parsed.samples.length === 0) return true;
+
+    const ctx = ensureLivePlaybackAudioContext();
+    if (!ctx || !lc.playbackGain) return false;
+    if (ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
+    const audioBuf = ctx.createBuffer(1, parsed.samples.length, 24000);
+    audioBuf.getChannelData(0).set(parsed.samples);
+    const src = ctx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(lc.playbackGain);
+
+    const nowT = ctx.currentTime;
+    const leadPad = lc.nativeFirstChunkOfTurn ? 0.035 : 0.004;
+    const startAt =
+      lc.nextStartTime && lc.nextStartTime > nowT + 0.002
+        ? lc.nextStartTime
+        : nowT + leadPad;
+    lc.nativeFirstChunkOfTurn = false;
+    lc.nativeActiveTurnSeq = parsed.turnSeq;
+    lc.nextStartTime = startAt + audioBuf.duration;
+    lc.chunksPlayedCount += 1;
+    lc.activeSources.add(src);
+    setLiveVoiceState("speaking", lc.subtitleText);
+
+    src.onended = () => {
+      lc.activeSources.delete(src);
+      if (lc.active && !isLivePlaybackCurrentlySpeaking() && lc.status === "speaking") {
+        lc.nextStartTime = 0;
+        lc.nativeFirstChunkOfTurn = true;
+        setLiveVoiceState("listening", "");
+      }
+    };
+    try {
+      src.start(startAt);
+    } catch {
+      lc.activeSources.delete(src);
+      return false;
+    }
+    return true;
+  }
+
+  function handleNativeVoiceJsonMessage(msg) {
+    const lc = state.liveCall;
+    if (!msg || typeof msg !== "object") return false;
+    const mtype = String(msg.type || "");
+    if (mtype === "native_interrupted") {
+      stopAllLiveTtsPlayback();
+      lc.nativeMinTurnSeq =
+        typeof msg.turn_seq === "number" ? msg.turn_seq : (lc.nativeMinTurnSeq || 1) + 1;
+      lc.nativeFirstChunkOfTurn = true;
+      setLiveVoiceState("listening", "");
+      return true;
+    }
+    if (mtype === "native_user_transcript") {
+      const txt = String(msg.text || "").trim();
+      if (txt && lc.status !== "speaking") {
+        setLiveVoiceState("listening", txt);
+      }
+      return true;
+    }
+    if (mtype === "native_assistant_transcript") {
+      const txt = String(msg.text || msg.delta || "").trim();
+      if (txt) {
+        setLiveVoiceState("speaking", txt);
+      }
+      return true;
+    }
+    if (mtype === "native_tool_call") {
+      if (msg.status === "running") {
+        const tName = String(msg.name || "");
+        const toolLabels = {
+          get_live_weather: "Узнаю актуальную погоду…",
+          web_search: "Ищу в интернете…",
+          grep_project_files: "Ищу в файлах проекта…",
+          read_project_file: "Читаю файл проекта…",
+        };
+        setLiveVoiceState("thinking", toolLabels[tName] || "Выполняю запрос…");
+      }
+      return true;
+    }
+    if (mtype === "native_turn_done") {
+      lc.nativeFirstChunkOfTurn = true;
+      if (!isLivePlaybackCurrentlySpeaking()) {
+        setLiveVoiceState("listening", "");
+      }
+      return true;
+    }
+    if (mtype === "native_state") {
+      const nextSt = String(msg.state || "");
+      if (nextSt === "speaking" || nextSt === "listening" || nextSt === "thinking") {
+        setLiveVoiceState(nextSt, lc.subtitleText);
+      }
+      return true;
+    }
+    if (mtype === "native_error") {
+      stopAllLiveTtsPlayback();
+      if (msg.code === "no_voice_provider") {
+        showChatGptVoiceNotConfiguredToast(String(msg.error || ""));
+      } else {
+        showToast(`ChatGPT Voice: ${String(msg.error || "ошибка подключения")}`);
+      }
+      stopLiveVoiceCall({ silent: true });
+      return true;
+    }
+    return false;
   }
 
   function setLiveVoiceState(nextStatus, subtitleOverride = undefined) {
     const lc = state.liveCall;
     if (!lc.active) return;
-    const effStatus = lc.muted && nextStatus === "listening" ? "muted" : nextStatus;
+    const effStatus =
+      lc.muted && nextStatus === "listening" ? "muted" : nextStatus;
     lc.status = effStatus;
     if (subtitleOverride !== undefined) {
       lc.subtitleText = String(subtitleOverride || "").trim();
@@ -43297,26 +46776,6 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
     if (els.liveVoiceSubtitle) {
       els.liveVoiceSubtitle.textContent = lc.subtitleText || "";
     }
-  }
-
-  function isLiveVoiceStopCommand(text) {
-    const norm = String(text || "")
-      .toLowerCase()
-      .replace(/ё/g, "е")
-      .replace(/[^\p{L}\p{N}\s]/gu, " ")
-      .replace(/\s+/g, " ")
-      .trim();
-    return LIVE_STOP_COMMANDS.has(norm);
-  }
-
-  function base64ToArrayBuffer(b64) {
-    const bin = atob(b64);
-    const len = bin.length;
-    const bytes = new Uint8Array(len);
-    for (let i = 0; i < len; i++) {
-      bytes[i] = bin.charCodeAt(i);
-    }
-    return bytes.buffer;
   }
 
   function ensureLivePlaybackAudioContext() {
@@ -43353,18 +46812,11 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
 
   function isLivePlaybackCurrentlySpeaking() {
     const lc = state.liveCall;
-    if (lc.activeSources && lc.activeSources.size > 0) return true;
-    if (lc.decodingCount > 0 || (lc.pendingAudioBySeq && lc.pendingAudioBySeq.size > 0)) return true;
-    if (typeof window !== "undefined" && window.speechSynthesis && window.speechSynthesis.speaking) {
-      return true;
-    }
-    return false;
+    return Boolean(lc.activeSources && lc.activeSources.size > 0);
   }
 
-  function stopAllLiveTtsPlayback({ markCooldown = true } = {}) {
+  function stopAllLiveTtsPlayback() {
     const lc = state.liveCall;
-    if (lc.pendingAudioBySeq) lc.pendingAudioBySeq.clear();
-    lc.decodingCount = 0;
     lc.nextStartTime = 0;
     if (lc.activeSources) {
       for (const src of Array.from(lc.activeSources)) {
@@ -43376,250 +46828,6 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
       }
       lc.activeSources.clear();
     }
-    if (typeof window !== "undefined" && window.speechSynthesis) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {}
-    }
-    if (markCooldown) {
-      lc.speakingCooldownUntil = Date.now() + 260;
-    }
-  }
-
-  function checkLivePlaybackIdleTransition() {
-    const lc = state.liveCall;
-    if (!lc.active) return;
-    if (isLivePlaybackCurrentlySpeaking()) return;
-    if (!lc.awaitingTurnResponse || lc.liveTtsDoneForTurn) {
-      lc.speakingCooldownUntil = Date.now() + 280;
-      lc.awaitingTurnResponse = false;
-      setLiveVoiceState("listening", "");
-    }
-  }
-
-  function drainOrderedLiveAudioQueue() {
-    const lc = state.liveCall;
-    if (!lc.active || !lc.playbackCtx || !lc.playbackGain) return;
-    while (lc.pendingAudioBySeq.has(lc.expectedSeq)) {
-      const entry = lc.pendingAudioBySeq.get(lc.expectedSeq);
-      lc.pendingAudioBySeq.delete(lc.expectedSeq);
-      lc.expectedSeq += 1;
-      if (!entry || !entry.buffer) continue;
-
-      const ctx = lc.playbackCtx;
-      if (ctx.state === "suspended") {
-        ctx.resume().catch(() => {});
-      }
-      const src = ctx.createBufferSource();
-      src.buffer = entry.buffer;
-      src.connect(lc.playbackGain);
-
-      const startAt = Math.max(ctx.currentTime + 0.015, lc.nextStartTime || 0);
-      lc.nextStartTime = startAt + entry.buffer.duration;
-      lc.activeSources.add(src);
-      setLiveVoiceState("speaking", entry.spokenText || lc.subtitleText);
-
-      src.onended = () => {
-        lc.activeSources.delete(src);
-        checkLivePlaybackIdleTransition();
-      };
-      try {
-        src.start(startAt);
-      } catch {
-        lc.activeSources.delete(src);
-      }
-    }
-    checkLivePlaybackIdleTransition();
-  }
-
-  async function enqueueLiveTtsChunkEvent(evt) {
-    const lc = state.liveCall;
-    if (!lc.active) return;
-    if (evt.live_session_id && lc.sessionId && evt.live_session_id !== lc.sessionId) return;
-    if (evt.chat_id && lc.chatId && evt.chat_id !== lc.chatId) return;
-
-    const b64 = String(evt.audio_b64 || "");
-    if (!b64) return;
-    const seq = Number(evt.seq ?? lc.expectedSeq);
-    const spokenText = String(evt.spoken_text || "").trim();
-    const mySessionId = lc.sessionId;
-    lc.chunksReceivedForTurn += 1;
-
-    const ctx = ensureLivePlaybackAudioContext();
-    if (!ctx) return;
-
-    lc.decodingCount += 1;
-    try {
-      const rawBuf = base64ToArrayBuffer(b64);
-      const decoded = await ctx.decodeAudioData(rawBuf.slice(0));
-      if (!lc.active || lc.sessionId !== mySessionId) return;
-      lc.pendingAudioBySeq.set(seq, { buffer: decoded, spokenText });
-    } catch {
-      // Skip malformed chunk without stalling subsequent seq numbers
-      if (lc.active && lc.sessionId === mySessionId) {
-        lc.pendingAudioBySeq.set(seq, { buffer: null, spokenText });
-      }
-    } finally {
-      if (lc.active && lc.sessionId === mySessionId) {
-        lc.decodingCount = Math.max(0, lc.decodingCount - 1);
-        drainOrderedLiveAudioQueue();
-      }
-    }
-  }
-
-  function sanitizeTextForClientFallbackTts(rawText) {
-    let s = String(rawText || "");
-    if (!s.trim()) return "";
-    const hadCode = /```|~~~/.test(s);
-    s = s.replace(/```[\s\S]*?```/g, " ").replace(/~~~[\s\S]*?~~~/g, " ");
-    s = s.replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1");
-    s = s.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
-    s = s.replace(/(?:https?|file|wss?):\/\/[^\s)]+/gi, " ");
-    s = s.replace(/\b[A-Za-z]:[\\/][^\s]+/g, " ");
-    s = s.replace(/[#*_~`>|]/g, " ").replace(/\s+/g, " ").trim();
-    if (hadCode && s.length < 4) return "Код выведен на экран.";
-    if (s.length > 600) {
-      s = s.slice(0, 560).replace(/\s+\S*$/, "") + ". Полный текст готов в чате.";
-    }
-    return s;
-  }
-
-  function speakViaBrowserSpeechSynthesisFallback(rawText) {
-    const lc = state.liveCall;
-    if (!lc.active || typeof window === "undefined" || !window.speechSynthesis) {
-      lc.awaitingTurnResponse = false;
-      setLiveVoiceState("listening", "");
-      return;
-    }
-    const clean = sanitizeTextForClientFallbackTts(rawText);
-    if (!clean) {
-      lc.awaitingTurnResponse = false;
-      setLiveVoiceState("listening", "");
-      return;
-    }
-    try {
-      window.speechSynthesis.cancel();
-      const utt = new SpeechSynthesisUtterance(clean);
-      utt.lang = state.voice.lang === "en" ? "en-US" : "ru-RU";
-      utt.rate = Math.max(0.8, Math.min(1.5, parseFloat(lc.ttsRate || "1.15") || 1.15));
-      utt.onstart = () => {
-        if (lc.active) setLiveVoiceState("speaking", clean);
-      };
-      utt.onend = () => {
-        if (!lc.active) return;
-        lc.speakingCooldownUntil = Date.now() + 280;
-        lc.awaitingTurnResponse = false;
-        setLiveVoiceState("listening", "");
-      };
-      utt.onerror = () => {
-        if (!lc.active) return;
-        lc.awaitingTurnResponse = false;
-        setLiveVoiceState("listening", "");
-      };
-      setLiveVoiceState("speaking", clean);
-      window.speechSynthesis.speak(utt);
-    } catch {
-      lc.awaitingTurnResponse = false;
-      setLiveVoiceState("listening", "");
-    }
-  }
-
-  function handleLiveVoiceServerTtsEvent(evt) {
-    const lc = state.liveCall;
-    if (!lc.active) return;
-    if (evt.live_session_id && lc.sessionId && evt.live_session_id !== lc.sessionId) return;
-    if (evt.chat_id && lc.chatId && evt.chat_id !== lc.chatId) return;
-
-    if (evt.type === "live_tts_chunk") {
-      enqueueLiveTtsChunkEvent(evt);
-    } else if (evt.type === "live_tts_done") {
-      lc.liveTtsDoneForTurn = true;
-      const total = Number(evt.total_chunks || 0);
-      if (total === 0 && lc.chunksReceivedForTurn === 0) {
-        const lastAssistant = [...state.messages]
-          .reverse()
-          .find((m) => m.role === "assistant" && (m.content || "").trim());
-        if (lastAssistant && lastAssistant.content) {
-          speakViaBrowserSpeechSynthesisFallback(lastAssistant.content);
-          return;
-        }
-      }
-      checkLivePlaybackIdleTransition();
-    } else if (evt.type === "live_tts_cancelled") {
-      lc.liveTtsDoneForTurn = true;
-      stopAllLiveTtsPlayback({ markCooldown: false });
-      lc.awaitingTurnResponse = false;
-      setLiveVoiceState("listening", "");
-    }
-  }
-
-  function handleLiveVoiceTurnWsError(_evt) {
-    const lc = state.liveCall;
-    if (!lc.active) return;
-    stopAllLiveTtsPlayback({ markCooldown: false });
-    lc.awaitingTurnResponse = false;
-    lc.liveTtsDoneForTurn = true;
-    setLiveVoiceState("listening", "");
-  }
-
-  function handleLiveVoiceActiveChatEvent(evt) {
-    const lc = state.liveCall;
-    if (!lc.active) return;
-    const t = evt.type;
-    if (t === "assistant_start") {
-      lc.activeTurnMsgId = evt.message ? evt.message.id : null;
-      if (!isLivePlaybackCurrentlySpeaking()) {
-        setLiveVoiceState("thinking", lc.subtitleText);
-      }
-    } else if (t === "thinking_status" || t === "tool_step") {
-      if (!isLivePlaybackCurrentlySpeaking() && lc.awaitingTurnResponse) {
-        setLiveVoiceState("thinking", lc.subtitleText);
-      }
-    } else if (t === "turn_cancelled" || t === "turn_error") {
-      stopAllLiveTtsPlayback({ markCooldown: false });
-      lc.awaitingTurnResponse = false;
-      lc.liveTtsDoneForTurn = true;
-      setLiveVoiceState("listening", "");
-    } else if (t === "turn_done") {
-      if (!evt.live_tts_pending) {
-        // Pre-restart server fallback: server did not stream live_tts_chunk events
-        lc.liveTtsDoneForTurn = true;
-        if (lc.chunksReceivedForTurn === 0 && evt.message && evt.message.content) {
-          speakViaBrowserSpeechSynthesisFallback(evt.message.content);
-        } else {
-          checkLivePlaybackIdleTransition();
-        }
-      }
-    }
-  }
-
-  function triggerLiveVoiceBargeIn() {
-    const lc = state.liveCall;
-    if (!lc.active) return;
-    const wasSpeaking = isLivePlaybackCurrentlySpeaking() || lc.status === "speaking";
-    const isChatGen = Boolean(lc.chatId && state.generatingChats.has(lc.chatId));
-    if (!wasSpeaking && !isChatGen) return;
-
-    stopAllLiveTtsPlayback({ markCooldown: false });
-    lc.speakingCooldownUntil = 0;
-    lc.awaitingTurnResponse = false;
-    lc.liveTtsDoneForTurn = true;
-
-    if (isChatGen && lc.chatId) {
-      sendWsOrQueue({ action: "cancel_generation", chat_id: lc.chatId });
-    }
-    if (lc.voiceWs && lc.wsConnected && lc.voiceWs.readyState === WebSocket.OPEN) {
-      try {
-        if (lc.serverLiveCallReady) {
-          lc.voiceWs.send(JSON.stringify({ action: "reset_buffer" }));
-        }
-        for (const preBuf of lc.preRollPcmRing) {
-          lc.voiceWs.send(preBuf);
-        }
-      } catch {}
-    }
-    lc.preRollPcmRing = [];
-    setLiveVoiceState("listening", "");
   }
 
   async function attachLiveCallPcmCapture(ctx, srcNode, onPcmBuffer) {
@@ -43864,54 +47072,7 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
         lc.rafId = null;
         return;
       }
-      const nowMs = Date.now();
-      const dtMs = lc.clientVadLastFrameAt ? Math.min(100, nowMs - lc.clientVadLastFrameAt) : 16;
-      lc.clientVadLastFrameAt = nowMs;
-
       const micRms = !lc.muted && lc.micAnalyser && micBuf ? computeAnalyserRms(lc.micAnalyser, micBuf) : 0;
-
-      // Full-Duplex Barge-In check while AI is speaking or generating
-      const aiSpeakingNow = isLivePlaybackCurrentlySpeaking() || lc.status === "speaking";
-      const aiGenNow = Boolean(lc.chatId && state.generatingChats.has(lc.chatId));
-      if (!lc.muted && (aiSpeakingNow || (aiGenNow && lc.status === "thinking"))) {
-        if (micRms >= 0.048) {
-          if (lc.bargeInLoudFrames === 0) lc.bargeInLoudSince = nowMs;
-          lc.bargeInLoudFrames += 1;
-          if (lc.bargeInLoudFrames >= 2 && nowMs - lc.bargeInLoudSince >= 220) {
-            lc.bargeInLoudFrames = 0;
-            lc.bargeInLoudSince = 0;
-            triggerLiveVoiceBargeIn();
-          }
-        } else {
-          lc.bargeInLoudFrames = 0;
-          lc.bargeInLoudSince = 0;
-        }
-      } else {
-        lc.bargeInLoudFrames = 0;
-        lc.bargeInLoudSince = 0;
-      }
-
-      // Client-side VAD fallback when connected to a pre-restart server without live_call_ready
-      if (
-        lc.clientVadFallback &&
-        !lc.muted &&
-        !aiSpeakingNow &&
-        nowMs >= lc.speakingCooldownUntil &&
-        lc.wsConnected
-      ) {
-        if (micRms >= 0.016) {
-          lc.clientVadActiveSpeechMs += dtMs;
-          lc.clientVadSilenceMs = 0;
-        } else if (lc.clientVadActiveSpeechMs > 0) {
-          lc.clientVadSilenceMs += dtMs;
-          const reqSil = lc.clientVadActiveSpeechMs >= 2200 ? 640 : 800;
-          if (lc.clientVadActiveSpeechMs >= 420 && lc.clientVadSilenceMs >= reqSil) {
-            lc.clientVadActiveSpeechMs = 0;
-            lc.clientVadSilenceMs = 0;
-            flushLiveVoiceUtteranceOnOldServer();
-          }
-        }
-      }
 
       if (nowTs - lastShiftAt >= 45) {
         lastShiftAt = nowTs;
@@ -43961,8 +47122,6 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
     }
     lc.wsConnected = false;
     lc.serverLiveCallReady = false;
-    clearTimeout(lc.serverFallbackTimer);
-    lc.serverFallbackTimer = null;
 
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const qToken = state.token ? `?token=${encodeURIComponent(state.token)}` : "";
@@ -43984,40 +47143,42 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
       }
       lc.wsConnected = true;
       lc.wsReconnectAttempts = 0;
-      const modelChoice =
-        state.voice.model === "fast" ? "gigaam-v3-e2e-ctc" : "gigaam-v3-e2e-rnnt";
+      const effTier = normalizeChatGptVoiceTier(lc.turboModel);
+      const startPayload = {
+        action: "start",
+        type: "start",
+        live_call: true,
+        live_mode: "native_audio",
+        sample_rate: 16000,
+        language: state.voice.lang || "ru",
+        voice_model: effTier,
+        turbo_model: effTier,
+        voice: getActiveChatGptVoiceId(),
+        chat_id: lc.chatId || state.activeChatId || "",
+        project_name: getActiveVoiceProjectName(),
+      };
       try {
-        ws.send(
-          JSON.stringify({
-            action: "start",
-            type: "start",
-            live_call: true,
-            sample_rate: 16000,
-            language: state.voice.lang || "ru",
-            engine: state.voice.engine === "live" ? "gigaam" : state.voice.engine || "gigaam",
-            model: modelChoice,
-            smart_format: Boolean(state.voice.smartFormat),
-            chat_id: lc.chatId || state.activeChatId || "",
-            project_name: getActiveVoiceProjectName(),
-          })
-        );
+        ws.send(JSON.stringify(startPayload));
       } catch {}
-
-      if (lc.status === "connecting") {
-        setLiveVoiceState(lc.muted ? "muted" : "listening", "");
-      }
-
-      // Dual-path probe: if server hasn't restarted onto v=70, live_call_ready won't arrive within 450ms
-      lc.serverFallbackTimer = setTimeout(() => {
-        lc.serverFallbackTimer = null;
-        if (lc.active && lc.sessionId === mySessionId && !lc.serverLiveCallReady) {
-          lc.clientVadFallback = true;
-        }
-      }, 450);
     };
 
     ws.onmessage = (ev) => {
       if (!lc.active || lc.sessionId !== mySessionId || lc.voiceWs !== ws) return;
+      if (ev.data instanceof ArrayBuffer) {
+        handleNativeAudioBinaryFrame(ev.data);
+        return;
+      }
+      if (typeof Blob !== "undefined" && ev.data instanceof Blob) {
+        ev.data
+          .arrayBuffer()
+          .then((buf) => {
+            if (lc.active && lc.sessionId === mySessionId && lc.voiceWs === ws) {
+              handleNativeAudioBinaryFrame(buf);
+            }
+          })
+          .catch(() => {});
+        return;
+      }
       let msg;
       try {
         msg = JSON.parse(ev.data);
@@ -44028,31 +47189,13 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
 
       if (msg.type === "live_call_ready") {
         lc.serverLiveCallReady = true;
-        lc.clientVadFallback = false;
-        clearTimeout(lc.serverFallbackTimer);
-        lc.serverFallbackTimer = null;
-      } else if (msg.type === "partial") {
-        const preview = String(msg.full_text || msg.unstable || msg.committed || "").trim();
-        lc.lastPartialText = preview;
-        if (preview && lc.status === "listening") {
-          setLiveVoiceState("listening", preview);
+        if (typeof msg.turn_seq === "number") {
+          lc.nativeMinTurnSeq = msg.turn_seq;
         }
-      } else if (msg.type === "live_utterance") {
-        const spoken = String(msg.text || "").trim();
-        lc.lastPartialText = "";
-        if (spoken) {
-          dispatchLiveVoiceUtterance(spoken, mySessionId);
-        }
-      } else if (msg.type === "final") {
-        // Pre-restart server fallback response after {type: "finish"}
-        const spoken = String(msg.text || lc.lastPartialText || "").trim();
-        lc.lastPartialText = "";
-        if (spoken) {
-          dispatchLiveVoiceUtterance(spoken, mySessionId);
-        }
-        if (lc.active && lc.sessionId === mySessionId) {
-          openLiveCallVoiceWebSocket(mySessionId);
-        }
+        lc.nativeFirstChunkOfTurn = true;
+        setLiveVoiceState(lc.muted ? "muted" : "listening", "");
+      } else {
+        handleNativeVoiceJsonMessage(msg);
       }
     };
 
@@ -44077,17 +47220,6 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
     ws.onerror = () => {};
   }
 
-  function flushLiveVoiceUtteranceOnOldServer() {
-    const lc = state.liveCall;
-    if (!lc.active || !lc.voiceWs || !lc.wsConnected) return;
-    if (lc.micCaptureHandle && typeof lc.micCaptureHandle.flush === "function") {
-      lc.micCaptureHandle.flush();
-    }
-    try {
-      lc.voiceWs.send(JSON.stringify({ type: "finish" }));
-    } catch {}
-  }
-
   function flushLiveVoiceNow() {
     const lc = state.liveCall;
     if (!lc.active || lc.muted) return;
@@ -44095,13 +47227,9 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
       lc.micCaptureHandle.flush();
     }
     if (lc.voiceWs && lc.wsConnected && lc.voiceWs.readyState === WebSocket.OPEN) {
-      if (lc.serverLiveCallReady) {
-        try {
-          lc.voiceWs.send(JSON.stringify({ action: "flush_utterance" }));
-        } catch {}
-      } else {
-        flushLiveVoiceUtteranceOnOldServer();
-      }
+      try {
+        lc.voiceWs.send(JSON.stringify({ action: "native_commit_turn" }));
+      } catch {}
     }
   }
 
@@ -44154,93 +47282,6 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
     return cid;
   }
 
-  function dispatchLiveVoiceUtterance(rawSpoken, mySessionId) {
-    const lc = state.liveCall;
-    lc.utteranceSendChain = lc.utteranceSendChain
-      .then(async () => {
-        if (!lc.active || lc.sessionId !== mySessionId) return;
-        const text = String(rawSpoken || "").trim();
-        if (!text) return;
-
-        if (isLiveVoiceStopCommand(text)) {
-          stopLiveVoiceCall();
-          showToast("Живой голосовой диалог завершён");
-          return;
-        }
-
-        // Stop any residual AI speech before starting the new turn
-        stopAllLiveTtsPlayback({ markCooldown: false });
-
-        let chatId = lc.chatId || state.activeChatId;
-        if (!chatId) {
-          chatId = await ensureLiveCallTargetChat();
-        }
-        if (!lc.active || lc.sessionId !== mySessionId || !chatId) return;
-
-        const isChatProj = Boolean(state.activeChat && state.activeChat.kind === "project");
-        const chosenAccess = isChatProj
-          ? (els.accessModeSelect && els.accessModeSelect.value) ||
-            (state.activeChat && state.activeChat.access_mode) ||
-            "read_only"
-          : "read_only";
-        const effectiveModel = resolveEffectiveLiveVoiceModel();
-
-        // Prepare turn playback tracking BEFORE sending WS message
-        lc.expectedSeq = 0;
-        lc.pendingAudioBySeq.clear();
-        lc.decodingCount = 0;
-        lc.chunksReceivedForTurn = 0;
-        lc.liveTtsDoneForTurn = false;
-        lc.awaitingTurnResponse = true;
-        lc.nextStartTime = 0;
-        setLiveVoiceState("thinking", text);
-
-        // NOTE: Do NOT touch els.promptInput.value — preserve user's manual draft!
-        const tempSendId = ++state.draftSendSeq;
-        const optMsg = {
-          id: `__opt_${tempSendId}`,
-          role: "user",
-          content: text,
-          attachments: [],
-          usage: {},
-          _optimistic: true,
-        };
-        beginTurnScroll(null);
-        state.messages.push(optMsg);
-        els.welcomeState.classList.add("hidden");
-        els.messagesList.appendChild(buildMessageDom(optMsg));
-        refreshChatOutline({ preserveOpenScroll: true });
-        followTurnReadingPosition();
-
-        state.recentlyFinishedAt.delete(String(chatId));
-        touchChatActivity(chatId, "live_voice_send");
-        markChatGenerating(chatId, true);
-        renderSidebarSafe("current");
-        syncComposerState();
-
-        sendWsOrQueue({
-          action: "send_message",
-          chat_id: chatId,
-          prompt: text,
-          attachments: [],
-          referenced_chat_ids: [],
-          model: effectiveModel,
-          access_mode: chosenAccess,
-          live_voice: true,
-          live_session_id: lc.sessionId,
-          tts_voice: lc.ttsVoice || "ru-RU-DmitryNeural",
-          tts_rate: rateMultiplierToEdgePct(lc.ttsRate),
-        });
-      })
-      .catch((err) => {
-        if (lc.active && lc.sessionId === mySessionId) {
-          lc.awaitingTurnResponse = false;
-          setLiveVoiceState("listening", "");
-          showToast(`Ошибка отправки голосовой реплики: ${(err && err.message) || "сбой"}`);
-        }
-      });
-  }
-
   async function acquireLiveWakeLock() {
     const lc = state.liveCall;
     if (!navigator.wakeLock || typeof navigator.wakeLock.request !== "function") return;
@@ -44284,9 +47325,18 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
     syncLiveVoiceControlsUI();
 
     const lc = state.liveCall;
+    if (lc.nativeCapabilities.loaded && !lc.nativeCapabilities.voiceReady) {
+      showChatGptVoiceNotConfiguredToast();
+      return;
+    }
+
     // Unlock BOTH Web Audio playback & microphone capture contexts synchronously inside user gesture!
     ensureLivePlaybackAudioContext();
     let preMicCtx = createGestureUnlockedAudioContext();
+
+    if (!lc.nativeCapabilities.loaded && state.token) {
+      void loadLiveVoiceCapabilities({ silent: true });
+    }
 
     let stream;
     try {
@@ -44323,21 +47373,11 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
     lc.muted = false;
     lc.chatId = state.activeChatId || "";
     lc.serverLiveCallReady = false;
-    lc.clientVadFallback = false;
-    lc.clientVadActiveSpeechMs = 0;
-    lc.clientVadSilenceMs = 0;
-    lc.clientVadLastFrameAt = 0;
-    lc.expectedSeq = 0;
-    lc.decodingCount = 0;
-    lc.chunksReceivedForTurn = 0;
-    lc.awaitingTurnResponse = false;
-    lc.liveTtsDoneForTurn = false;
-    lc.speakingCooldownUntil = 0;
-    lc.preRollPcmRing = [];
-    lc.bargeInLoudFrames = 0;
-    lc.bargeInLoudSince = 0;
+    lc.chunksPlayedCount = 0;
     lc.subtitleText = "";
-    lc.lastPartialText = "";
+    lc.nativeMinTurnSeq = 1;
+    lc.nativeActiveTurnSeq = 1;
+    lc.nativeFirstChunkOfTurn = true;
     lc.micStream = stream;
     lc.startTime = Date.now();
 
@@ -44371,23 +47411,9 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
       lc.micAudioCtx = micCtx;
       lc.micAnalyser = analyser;
 
+      // Full-duplex 16 kHz Int16LE PCM capture directly to unified ChatGPT Voice server
       lc.micCaptureHandle = await attachLiveCallPcmCapture(micCtx, src, (pcmBuf) => {
         if (!lc.active || lc.sessionId !== mySessionId || lc.muted) return;
-        const now = Date.now();
-        const aiSpeaking =
-          isLivePlaybackCurrentlySpeaking() ||
-          lc.status === "speaking" ||
-          now < lc.speakingCooldownUntil;
-
-        if (aiSpeaking) {
-          // Echo gate: keep last 2 chunks (~400ms) in pre-roll ring for seamless barge-in
-          lc.preRollPcmRing.push(pcmBuf);
-          if (lc.preRollPcmRing.length > 2) {
-            lc.preRollPcmRing.shift();
-          }
-          return;
-        }
-
         if (lc.voiceWs && lc.wsConnected && lc.voiceWs.readyState === WebSocket.OPEN) {
           try {
             lc.voiceWs.send(pcmBuf);
@@ -44402,8 +47428,15 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
       return;
     }
 
-    if (!state.activeChatId) {
-      ensureLiveCallTargetChat().catch(() => {});
+    if (!lc.chatId) {
+      try {
+        lc.chatId = await ensureLiveCallTargetChat();
+      } catch (err) {
+        stopLiveVoiceCall({ silent: true });
+        showToast(`Не удалось создать чат для ChatGPT Voice: ${(err && err.message) || "сбой"}`);
+        return;
+      }
+      if (!lc.active || lc.sessionId !== mySessionId) return;
     }
 
     acquireLiveWakeLock();
@@ -44418,14 +47451,10 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
     lc.sessionId = "";
     lc.wsReconnectAttempts = 0;
     lc.muted = false;
-    lc.awaitingTurnResponse = false;
-    lc.liveTtsDoneForTurn = true;
-    lc.preRollPcmRing = [];
+    lc.chunksPlayedCount = 0;
     lc.subtitleText = "";
-    lc.lastPartialText = "";
+    lc.nativeFirstChunkOfTurn = true;
 
-    clearTimeout(lc.serverFallbackTimer);
-    lc.serverFallbackTimer = null;
     clearTimeout(lc.wsReconnectTimer);
     lc.wsReconnectTimer = null;
 
@@ -44439,7 +47468,7 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
     }
     stopLiveVoiceCanvasSizeObserver();
 
-    stopAllLiveTtsPlayback({ markCooldown: false });
+    stopAllLiveTtsPlayback();
 
     if (lc.voiceWs) {
       try {
@@ -44532,20 +47561,25 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
 
   function cycleLiveVoiceSpeaker() {
     const lc = state.liveCall;
-    const voices = getActiveLiveVoiceCandidates();
-    const idx = voices.findIndex((v) => v.id === lc.ttsVoice);
-    const next = voices[(idx + 1) % voices.length];
-    lc.ttsVoice = next.id;
+    const curId = getActiveChatGptVoiceId();
+    const idx = LIVE_CHATGPT_VOICES.findIndex((v) => v.id === curId);
+    const next = LIVE_CHATGPT_VOICES[(idx + 1) % LIVE_CHATGPT_VOICES.length];
+    lc.voiceId = next.id;
+    if (lc.nativeCapabilities) {
+      lc.nativeCapabilities.openaiVoice = next.id;
+    }
     saveLiveVoicePrefsForUser();
     syncLiveVoiceControlsUI();
-  }
-
-  function cycleLiveVoiceRate() {
-    const lc = state.liveCall;
-    const idx = LIVE_RATE_STEPS.indexOf(lc.ttsRate);
-    lc.ttsRate = LIVE_RATE_STEPS[(idx + 1) % LIVE_RATE_STEPS.length];
-    saveLiveVoicePrefsForUser();
-    syncLiveVoiceControlsUI();
+    if (state.token) {
+      void saveNativeAudioSettingsConfig({ openai_voice: next.id }).catch(() => {});
+    }
+    if (lc.active && lc.sessionId) {
+      stopAllLiveTtsPlayback();
+      lc.nativeMinTurnSeq = 1;
+      lc.nativeFirstChunkOfTurn = true;
+      setLiveVoiceState("connecting", "");
+      openLiveCallVoiceWebSocket(lc.sessionId);
+    }
   }
 
   // ===================== WORKSPACE LAYOUT OBSERVERS (v87) =====================
@@ -44590,7 +47624,44 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
     }
   }
 
+  let workspaceLayoutObserversBound = false;
+
+  function syncMobileVisualViewport() {
+    if (typeof window === "undefined" || typeof document === "undefined") return;
+    const vv = window.visualViewport;
+    const vvHeight =
+      vv && Number(vv.height) > 0
+        ? Math.round(vv.height)
+        : Math.round(Number(window.innerHeight) || 0);
+    const docEl = document.documentElement;
+    if (vvHeight > 0 && docEl && docEl.style && typeof docEl.style.setProperty === "function") {
+      docEl.style.setProperty("--app-visual-vh", `${vvHeight}px`);
+    }
+    const curScrollY = Number(window.scrollY || window.pageYOffset || 0);
+    const curScrollX = Number(window.scrollX || window.pageXOffset || 0);
+    if (curScrollY !== 0 || curScrollX !== 0) {
+      if (typeof window.scrollTo === "function") {
+        try {
+          window.scrollTo(0, 0);
+        } catch {}
+      }
+    }
+    if (docEl && Number(docEl.scrollTop || 0) !== 0) {
+      docEl.scrollTop = 0;
+    }
+    if (document.body && Number(document.body.scrollTop || 0) !== 0) {
+      document.body.scrollTop = 0;
+    }
+    resizePromptInput();
+    applyWorkspaceLayoutMetrics();
+  }
+
   function setupWorkspaceLayoutObservers() {
+    if (workspaceLayoutObserversBound) {
+      syncMobileVisualViewport();
+      return;
+    }
+    workspaceLayoutObserversBound = true;
     let layoutRaf = 0;
     let lastObservedViewportWidth =
       typeof window !== "undefined" ? Number(window.innerWidth || 0) : 0;
@@ -44623,7 +47694,17 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
       if (ws && typeof ws === "object") ro.observe(ws);
     }
     window.addEventListener("resize", schedule);
-    applyWorkspaceLayoutMetrics();
+    window.addEventListener("resize", syncMobileVisualViewport);
+    window.addEventListener("orientationchange", syncMobileVisualViewport);
+    if (window.visualViewport && typeof window.visualViewport.addEventListener === "function") {
+      window.visualViewport.addEventListener("resize", syncMobileVisualViewport);
+      window.visualViewport.addEventListener("scroll", syncMobileVisualViewport);
+    }
+    if (els.promptInput && typeof els.promptInput.addEventListener === "function") {
+      els.promptInput.addEventListener("focus", syncMobileVisualViewport);
+      els.promptInput.addEventListener("blur", syncMobileVisualViewport);
+    }
+    syncMobileVisualViewport();
   }
 
   // ===================== EVENT LISTENERS =====================
@@ -44642,6 +47723,8 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
       closeModelPickerMenu();
     } else if (els.orModelSuggestList && !els.orModelSuggestList.classList.contains("hidden")) {
       closeOpenRouterModelSuggestions();
+    } else if (els.chatAgentsPopover && !els.chatAgentsPopover.classList.contains("hidden")) {
+      closeChatAgentsPopover({ restoreFocus: true });
     } else if (els.chatContextMenu && !els.chatContextMenu.classList.contains("hidden")) {
       closeChatContextMenu();
     } else if (els.projectContextMenu && !els.projectContextMenu.classList.contains("hidden")) {
@@ -45542,6 +48625,22 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
 
     if (els.modelPickerMenu) {
       els.modelPickerMenu.addEventListener("click", (e) => {
+        const effBtn = e.target.closest("[data-or-effort]");
+        if (effBtn && !effBtn.disabled) {
+          e.preventDefault();
+          e.stopPropagation();
+          applyOpenRouterEffortChoice(effBtn.dataset.orEffort || "auto", "chat");
+          return;
+        }
+        const catBtn = e.target.closest("[data-open-or-catalog]");
+        if (catBtn) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeModelPickerMenu();
+          if (state.openrouter) state.openrouter.catalogTarget = "chat";
+          openOpenRouterModal("catalog");
+          return;
+        }
         const accBtn = e.target.closest("[data-tab-acc-provider]");
         if (accBtn) {
           e.preventDefault();
@@ -46822,6 +49921,10 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
         return;
       }
 
+      if (handleProtectedHubFileLinkClick(e)) {
+        return;
+      }
+
       const lightboxEl = e.target.closest("[data-lightbox-src]");
       if (lightboxEl && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.button === 0) {
         e.preventDefault();
@@ -46978,11 +50081,27 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
       if (returnHqBtn) {
         e.preventDefault();
         e.stopPropagation();
-        const archiveSource = returnHqBtn.dataset.returnArchiveSource === "1";
         const m = findMsg(returnHqBtn.dataset.returnToHq);
         const execChat = state.activeChat ? Object.assign({}, state.activeChat) : null;
+        const archiveSource =
+          returnHqBtn.dataset.returnArchiveSource === "1" && !(execChat && execChat.pinned);
         if (m && execChat) {
-          const hqChat = findTargetHqChatForReturn(execChat);
+          const stagedDraftTarget = !e.shiftKey
+            ? findStagedHqDraftTargetChat(execChat.id, m.id)
+            : null;
+          if (stagedDraftTarget && stagedDraftTarget.id && !archiveSource) {
+            closeSendToCodeMenu();
+            closeChatContextMenu();
+            closeModelPickerMenu();
+            closeChatMentionMenu();
+            await openHubChat(stagedDraftTarget.id);
+            if (els.promptInput && !isMobileViewport()) {
+              els.promptInput.focus();
+            }
+            return;
+          }
+          const hqChat =
+            stagedDraftTarget || findTargetHqChatForReturn(execChat, m, state.messages);
           if (!hqChat || !hqChat.id) {
             showToast("В этом проекте не найдена вкладка Штаба («Обсуждение»)");
             return;
@@ -47006,25 +50125,33 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
           if (e.shiftKey) {
             const hqDraftKey = `chat:${hqChat.id}`;
             const prevDraft = state.chatDrafts.get(hqDraftKey);
-            if (
-              prevDraft &&
-              prevDraft.pendingHqReturn &&
-              String(prevDraft.pendingHqReturn.sourceChatId || "") === String(execChat.id) &&
-              String(prevDraft.pendingHqReturn.sourceMsgId ?? "") === String(m.id)
-            ) {
-              prevDraft.pendingHqReturn = null;
-              if (Array.isArray(prevDraft.referencedChats)) {
-                prevDraft.referencedChats = prevDraft.referencedChats.filter(
-                  (rc) => !(rc && rc._fromHqReturn && String(rc.id) === String(execChat.id))
-                );
-              }
-              if (
-                !String(prevDraft.text || "").trim() &&
-                (!Array.isArray(prevDraft.attachments) || prevDraft.attachments.length === 0) &&
-                (!Array.isArray(prevDraft.referencedChats) ||
-                  prevDraft.referencedChats.length === 0)
-              ) {
-                state.chatDrafts.delete(hqDraftKey);
+            if (prevDraft) {
+              const prevPending = getEffectivePendingHqReturns(prevDraft);
+              const filteredPending = prevPending.filter(
+                (x) =>
+                  !(
+                    x &&
+                    String(x.sourceChatId || "") === String(execChat.id) &&
+                    String(x.sourceMsgId ?? "") === String(m.id)
+                  )
+              );
+              if (filteredPending.length !== prevPending.length) {
+                prevDraft.pendingHqReturns = filteredPending;
+                prevDraft.pendingHqReturn = filteredPending[0] || null;
+                if (Array.isArray(prevDraft.referencedChats)) {
+                  prevDraft.referencedChats = prevDraft.referencedChats.filter(
+                    (rc) => !(rc && rc._fromHqReturn && String(rc.id) === String(execChat.id))
+                  );
+                }
+                if (
+                  filteredPending.length === 0 &&
+                  !String(prevDraft.text || "").trim() &&
+                  (!Array.isArray(prevDraft.attachments) || prevDraft.attachments.length === 0) &&
+                  (!Array.isArray(prevDraft.referencedChats) ||
+                    prevDraft.referencedChats.length === 0)
+                ) {
+                  state.chatDrafts.delete(hqDraftKey);
+                }
               }
             }
             const hqModel = pickValidModelOptionId(
@@ -47093,7 +50220,7 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
                 skipActiveFallback: true,
               });
               await openHubChat(hqChat.id);
-              showToast("↩ Отчёт отправлен в Штаб, ветка убрана в архив", 4200);
+              showToast(`↩ Отчёт отправлен в «${hqTitle}», ветка убрана в архив`, 4200);
             } else {
               showToast(`↩ Отчёт отправлен в «${hqTitle}»`, 4200, {
                 label: "Перейти →",
@@ -47161,8 +50288,8 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
           const pendingList = prevDraft ? getEffectivePendingHqReturns(prevDraft).slice() : [];
           const slot = pendingList.findIndex(x => String(x.sourceChatId) === String(execChat.id));
           if (slot >= 0) pendingList[slot] = pendingHqObj;
-          else if (pendingList.length < 4) pendingList.push(pendingHqObj);
-          else { showToast("Можно прикрепить до 4 отчётов"); return; }
+          else if (pendingList.length < MAX_PENDING_HQ_RETURNS) pendingList.push(pendingHqObj);
+          else { showToast(`Можно прикрепить до ${MAX_PENDING_HQ_RETURNS} отчётов`); return; }
           const sharedMode = pendingList[0].reviewMode || "fast";
           pendingList.forEach(x => {
             x.reviewMode = sharedMode;
@@ -47171,7 +50298,7 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
           state.chatDrafts.set(hqDraftKey, {
             text: keptText,
             attachments: keptAttachments,
-            referencedChats: nextRefs.slice(0, 3),
+            referencedChats: nextRefs.slice(0, MAX_REFERENCED_CHATS),
             pendingHqReturn: pendingList[0],
             pendingHqReturns: pendingList,
             pendingHqReturnExpandedSource: null,
@@ -47208,7 +50335,7 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
           ) {
             state.pendingReferencedChats.push(Object.assign({}, refItem));
           }
-          state.pendingReferencedChats = state.pendingReferencedChats.slice(0, 3);
+          state.pendingReferencedChats = state.pendingReferencedChats.slice(0, MAX_REFERENCED_CHATS);
           renderPendingHqReturnPreview();
           renderPendingReferencedChats();
           renderContextMeter();
@@ -47589,11 +50716,30 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
           if (
             !pinnedAtAnswerStart &&
             !scrolledUp &&
+            !(now < scrollGuard.programmaticUntil && !state.autoScroll) &&
             (now >= scrollGuard.userIntentPauseUntil || distFromBottom <= 8)
           ) {
             state.autoScroll = true;
             if (scrollGuard.mode === "user_free") {
-              scrollGuard.mode = "follow_tail";
+              let awaitingAnswerText = false;
+              if (
+                isActiveViewGenerating() &&
+                scrollGuard.anchorMsgId !== null &&
+                scrollGuard.anchorMsgId !== undefined
+              ) {
+                const anchorMsg = findMsg(scrollGuard.anchorMsgId);
+                if (anchorMsg) {
+                  const anchorHasText =
+                    stripTaskProfileFromText(String(anchorMsg.content || "")).trim().length > 0;
+                  awaitingAnswerText = !anchorHasText;
+                }
+              }
+              if (awaitingAnswerText) {
+                scrollGuard.mode = "follow_answer_start";
+                scrollGuard.lockedAtAnswerStart = false;
+              } else {
+                scrollGuard.mode = "follow_tail";
+              }
             }
           }
         } else if (now >= scrollGuard.programmaticUntil) {
@@ -47626,6 +50772,11 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
       enterFollowTailScroll();
       scrollToBottom(false);
     });
+    if (els.scrollMsgStartBtn) {
+      els.scrollMsgStartBtn.addEventListener("click", () => {
+        jumpToCurrentMessageStart();
+      });
+    }
 
     // ===================== SMART CHAT OUTLINE & BOOKMARKS LISTENERS =====================
     if (els.messagesContainer) {
@@ -47692,6 +50843,7 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
       });
       els.chatOutlineRail.addEventListener("click", (e) => {
         e.stopPropagation();
+        ensureOutlineModelBuilt();
         const tick = e.target.closest("[data-outline-turn]");
         if (tick) {
           const turnNum = Number(tick.dataset.outlineTurn || 0);
@@ -48139,7 +51291,7 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
         saveCurrentComposerDraft();
         refreshSourceMessageReturnUi(clearedSrc.sourceChatId, clearedSrc.sourceMsgId);
       }
-      resizePromptInput();
+      scheduleResizePromptInput();
       syncComposerState();
       checkPromptInputForChatMention();
       handleComposerActivityInput();
@@ -48662,7 +51814,7 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
             state.pendingHqReturn.archiveSourceOnSend = !Boolean(
               state.pendingHqReturn.archiveSourceOnSend
             );
-            state.pendingReferencedChats = state.pendingReferencedChats.slice(0, 3);
+            state.pendingReferencedChats = state.pendingReferencedChats.slice(0, MAX_REFERENCED_CHATS);
           renderPendingHqReturnPreview();
             saveCurrentComposerDraft();
           }
@@ -48706,7 +51858,7 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
             },
           };
           state.pendingHqReturn = null; state.pendingHqReturns = [];
-          state.pendingReferencedChats = state.pendingReferencedChats.slice(0, 3);
+          state.pendingReferencedChats = state.pendingReferencedChats.slice(0, MAX_REFERENCED_CHATS);
           renderPendingHqReturnPreview();
           if (els.promptInput) {
             state.userTypedSinceSend = true;
@@ -48740,7 +51892,7 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
             );
             renderPendingReferencedChats();
           }
-          state.pendingReferencedChats = state.pendingReferencedChats.slice(0, 3);
+          state.pendingReferencedChats = state.pendingReferencedChats.slice(0, MAX_REFERENCED_CHATS);
           renderPendingHqReturnPreview();
           renderContextMeter();
           saveCurrentComposerDraft();
@@ -48842,7 +51994,7 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
                 : getKnownRegularChatsForMention();
               for (const spec of rawSpecs) {
                 const rcid = typeof spec === "string" ? spec : spec && spec.id;
-                if (!rcid || state.pendingReferencedChats.length >= 3) continue;
+                if (!rcid || state.pendingReferencedChats.length >= MAX_REFERENCED_CHATS) continue;
                 if (state.pendingReferencedChats.some((rc) => rc.id === rcid)) continue;
                 const found =
                   knownPool.find((c) => c.id === rcid) || findChatObjectAnywhere(rcid);
@@ -48865,7 +52017,7 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
               state.pendingHqReturn = null; state.pendingHqReturns = [];
               state.pendingHqReturnExpandedSource = null;
               state.pendingForward = null;
-              state.pendingReferencedChats = state.pendingReferencedChats.slice(0, 3);
+              state.pendingReferencedChats = state.pendingReferencedChats.slice(0, MAX_REFERENCED_CHATS);
           renderPendingHqReturnPreview();
               renderPendingForwardPreview();
               state.pendingReply = {
@@ -49015,13 +52167,42 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
     if (els.liveVoiceVoiceBtn) {
       els.liveVoiceVoiceBtn.addEventListener("click", cycleLiveVoiceSpeaker);
     }
-    if (els.liveVoiceRateBtn) {
-      els.liveVoiceRateBtn.addEventListener("click", cycleLiveVoiceRate);
-    }
     if (els.liveVoiceModelSelect) {
-      els.liveVoiceModelSelect.addEventListener("change", () => {
-        state.liveCall.turboModel = els.liveVoiceModelSelect.value || "gemini-3.8-flash-low";
+      els.liveVoiceModelSelect.addEventListener("change", async () => {
+        const picked = normalizeChatGptVoiceTier(els.liveVoiceModelSelect.value);
+        const lc = state.liveCall;
+        lc.turboModel = picked;
         saveLiveVoicePrefsForUser();
+        syncLiveVoiceControlsUI();
+        if (!lc.active) return;
+        stopAllLiveTtsPlayback();
+        lc.nativeMinTurnSeq = 1;
+        lc.nativeFirstChunkOfTurn = true;
+        if (!lc.chatId) {
+          try {
+            lc.chatId = await ensureLiveCallTargetChat();
+          } catch (err) {
+            showToast(`Не удалось создать чат: ${(err && err.message) || "сбой"}`);
+            return;
+          }
+        }
+        setLiveVoiceState("connecting", "");
+        openLiveCallVoiceWebSocket(lc.sessionId);
+      });
+    }
+    if (els.saveNativeAudioConfigBtn) {
+      els.saveNativeAudioConfigBtn.addEventListener("click", () => {
+        void saveNativeAudioSettingsConfig();
+      });
+    }
+    if (els.testNativeOpenaiBtn) {
+      els.testNativeOpenaiBtn.addEventListener("click", () => {
+        void testNativeAudioProvider();
+      });
+    }
+    if (els.clearNativeOpenaiKeyBtn) {
+      els.clearNativeOpenaiKeyBtn.addEventListener("click", () => {
+        void clearNativeAudioProviderKey();
       });
     }
     els.dismissVoiceHttpsBtn.addEventListener("click", () => {
@@ -49476,6 +52657,13 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
         regenerateOpenRouterOutlineTitles(true);
       });
     }
+    if (els.orRulesModeSwitch) {
+      els.orRulesModeSwitch.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-or-rules-mode]");
+        if (!btn) return;
+        switchOpenRouterRulesMode(btn.dataset.orRulesMode || "mcp");
+      });
+    }
     if (els.orPresetsBar && els.orRulesTextarea) {
       els.orPresetsBar.addEventListener("click", (e) => {
         const chip = e.target.closest("[data-or-preset]");
@@ -49498,6 +52686,73 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
         if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
           e.preventDefault();
           saveOpenRouterConfig();
+        }
+      });
+    }
+    if (els.orAgentPresetsBar && els.orAgentRulesTextarea) {
+      els.orAgentPresetsBar.addEventListener("click", (e) => {
+        const chip = e.target.closest("[data-or-agent-preset]");
+        if (!chip) return;
+        const tpl = OPENROUTER_AGENT_RULE_PRESETS[chip.dataset.orAgentPreset];
+        if (!tpl) return;
+        const current = (els.orAgentRulesTextarea.value || "").trim();
+        if (current && !current.includes(tpl)) {
+          els.orAgentRulesTextarea.value = `${current}\n\n${tpl}`;
+        } else if (!current) {
+          els.orAgentRulesTextarea.value = tpl;
+        }
+        updateOpenRouterFormDirtyAndCounter();
+        els.orAgentRulesTextarea.focus();
+      });
+    }
+    if (els.orAgentRulesTextarea) {
+      els.orAgentRulesTextarea.addEventListener("input", updateOpenRouterFormDirtyAndCounter);
+      els.orAgentRulesTextarea.addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          e.preventDefault();
+          saveOpenRouterConfig();
+        }
+      });
+    }
+    if (els.orCatalogSearchInput) {
+      els.orCatalogSearchInput.addEventListener("input", () => {
+        state.openrouter.catalogQuery = els.orCatalogSearchInput.value.trim();
+        scheduleOpenRouterCatalogSearch();
+      });
+    }
+    if (els.orCatalogSortSelect) {
+      els.orCatalogSortSelect.addEventListener("change", () => {
+        state.openrouter.catalogSort = els.orCatalogSortSelect.value || "popular";
+        loadOpenRouterCatalog({ refresh: false });
+      });
+    }
+    if (els.orCatalogRefreshBtn) {
+      els.orCatalogRefreshBtn.addEventListener("click", () => {
+        loadOpenRouterCatalog({ refresh: true });
+      });
+    }
+    if (els.orCatalogFiltersBar) {
+      els.orCatalogFiltersBar.addEventListener("click", (e) => {
+        const chip = e.target.closest("[data-or-filter]");
+        if (!chip) return;
+        const fk = chip.dataset.orFilter;
+        if (!fk || !state.openrouter.catalogFilters) return;
+        state.openrouter.catalogFilters[fk] = !state.openrouter.catalogFilters[fk];
+        loadOpenRouterCatalog({ refresh: false });
+      });
+    }
+    if (els.orCatalogBody) {
+      els.orCatalogBody.addEventListener("click", (e) => {
+        const pinBtn = e.target.closest("[data-or-toggle-pin]");
+        if (pinBtn) {
+          e.preventDefault();
+          togglePinOpenRouterModel(pinBtn.dataset.orTogglePin || "");
+          return;
+        }
+        const useBtn = e.target.closest("[data-or-use-model]");
+        if (useBtn) {
+          e.preventDefault();
+          applyOpenRouterModelFromCatalog(useBtn.dataset.orUseModel || "");
         }
       });
     }
@@ -50088,9 +53343,93 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
         state.proxyUi.adminDraftMode = nextMode;
         setSegmentedProxyMode(els.globalProxyModeGroup, els.globalProxyCustomBox, nextMode, {
           clearBadgeEl: els.globalProxyTestResult,
+          subscriptionBoxEl: els.globalProxySubscriptionBox,
         });
         if (nextMode === "custom" && els.globalProxySpecInput) {
           els.globalProxySpecInput.focus();
+        } else if (nextMode === "subscription") {
+          renderXraySubscriptionsUI(state.proxySettings, { resetPolicyInputs: false });
+        }
+      });
+    }
+    if (els.addXraySubBtn) {
+      els.addXraySubBtn.addEventListener("click", addXraySubscriptionAdmin);
+    }
+    if (els.xraySubUrlInput) {
+      els.xraySubUrlInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          addXraySubscriptionAdmin();
+        }
+      });
+    }
+    if (els.pingAllXraySubNodesBtn) {
+      els.pingAllXraySubNodesBtn.addEventListener("click", pingAllXraySubscriptionNodesAdmin);
+    }
+    if (els.syncAllXraySubsBtn) {
+      els.syncAllXraySubsBtn.addEventListener("click", () => syncXraySubscriptionsAdmin(""));
+    }
+    if (els.saveXraySubPolicyBtn) {
+      els.saveXraySubPolicyBtn.addEventListener("click", () => saveXraySubscriptionPolicyAdmin());
+    }
+    if (els.xraySubsList) {
+      els.xraySubsList.addEventListener("change", (e) => {
+        const chk = e.target.closest("[data-sub-action='toggle']");
+        if (!chk) return;
+        toggleXraySubscriptionEnabledAdmin(String(chk.dataset.subId || ""), Boolean(chk.checked));
+      });
+      els.xraySubsList.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-sub-action]");
+        if (!btn) return;
+        const action = String(btn.dataset.subAction || "");
+        const sid = String(btn.dataset.subId || "");
+        if (action === "sync") {
+          syncXraySubscriptionsAdmin(sid);
+        } else if (action === "delete") {
+          deleteXraySubscriptionAdmin(sid, String(btn.dataset.subTitle || ""));
+        }
+      });
+    }
+    if (els.xraySubPriorityList) {
+      els.xraySubPriorityList.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-prio-action]");
+        if (!btn) return;
+        const action = String(btn.dataset.prioAction || "");
+        const nk = String(btn.dataset.nodeKey || "");
+        const keys = getCurrentXraySubPriorityKeys();
+        const idx = keys.indexOf(nk);
+        if (idx < 0) return;
+        if (action === "up" && idx > 0) {
+          const tmp = keys[idx - 1];
+          keys[idx - 1] = keys[idx];
+          keys[idx] = tmp;
+        } else if (action === "down" && idx < keys.length - 1) {
+          const tmp = keys[idx + 1];
+          keys[idx + 1] = keys[idx];
+          keys[idx] = tmp;
+        } else if (action === "remove") {
+          keys.splice(idx, 1);
+        } else {
+          return;
+        }
+        saveXraySubscriptionPolicyAdmin({ priorityKeys: keys });
+      });
+    }
+    if (els.xraySubNodesList) {
+      els.xraySubNodesList.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-node-action]");
+        if (!btn) return;
+        const action = String(btn.dataset.nodeAction || "");
+        const nk = String(btn.dataset.nodeKey || "");
+        if (!nk) return;
+        if (action === "toggle-prio") {
+          const keys = getCurrentXraySubPriorityKeys();
+          const idx = keys.indexOf(nk);
+          if (idx >= 0) keys.splice(idx, 1);
+          else if (keys.length < 32) keys.push(nk);
+          saveXraySubscriptionPolicyAdmin({ priorityKeys: keys });
+        } else if (action === "activate") {
+          saveXraySubscriptionPolicyAdmin({ activateNodeKey: nk });
         }
       });
     }
@@ -50483,6 +53822,7 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
         openProjectMemoryModal(proj, "settings");
       });
     }
+    bindEmptySkeletonBannerEvents();
     if (els.openDesktopMigrationBtn) {
       els.openDesktopMigrationBtn.addEventListener("click", openDesktopMigrationModal);
     }
@@ -50897,6 +54237,7 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
       state.outline.pendingSwitchForceSync = false;
       state.generatingChats.clear();
       state.localGenStartedAt.clear();
+      if (state.lastStreamEventAt) state.lastStreamEventAt.clear();
       state.recentlyFinishedAt.clear();
       state.uploadingChats.clear();
       state.compactingChats.clear();
@@ -50984,6 +54325,7 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
       state.projectMemory.dataByProject.clear();
       state.projectMemory.parallelRunsByProject.clear();
       closeChatMentionMenu();
+      closeChatAgentsPopover();
       closeSendToCodeMenu();
       closeProjectContextMenu();
       closeHandoffNewTabModal();
@@ -51034,6 +54376,11 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
         syncLiveAssistantElapsedDom();
         handleAppForegroundResume("visibility");
       }
+    });
+
+    window.addEventListener("pagehide", () => {
+      saveCurrentComposerDraft();
+      saveActiveChatSnapshotNow();
     });
 
     window.addEventListener("pageshow", (ev) => {
@@ -51859,16 +55206,79 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
     }
   }
 
+  function getDismissedSkeletonStorageKey() {
+    return `agy_hub_dismissed_skeleton_${getRadarUserKey()}`;
+  }
+
+  function loadDismissedSkeletonProjects() {
+    const out = new Set();
+    try {
+      const raw = localStorage.getItem(getDismissedSkeletonStorageKey());
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            const norm = String(item || "").trim().toLowerCase();
+            if (norm) out.add(norm);
+          }
+        }
+      }
+    } catch {}
+    return out;
+  }
+
+  function saveDismissedSkeletonProjects(namesSet) {
+    try {
+      const arr = Array.from(namesSet || [])
+        .map((v) => String(v || "").trim().toLowerCase())
+        .filter(Boolean);
+      localStorage.setItem(getDismissedSkeletonStorageKey(), JSON.stringify(arr));
+    } catch {}
+  }
+
+  function isSkeletonBannerDismissedForProject(projName) {
+    const norm = String(projName || "").trim().toLowerCase();
+    if (!norm) return false;
+    return loadDismissedSkeletonProjects().has(norm);
+  }
+
+  function dismissSkeletonBannerForProject(projName) {
+    const norm = String(projName || "").trim().toLowerCase();
+    if (!norm) return;
+    const set = loadDismissedSkeletonProjects();
+    set.add(norm);
+    saveDismissedSkeletonProjects(set);
+  }
+
+  function bindEmptySkeletonBannerEvents() {
+    const btn = els.dismissSkeletonBannerBtn;
+    if (!btn || (btn.dataset && btn.dataset.boundDismiss === "1")) return;
+    if (btn.dataset) btn.dataset.boundDismiss = "1";
+    btn.addEventListener("click", () => {
+      const proj = String(getActiveProjectContextName() || state.selectedProject || "").trim();
+      if (proj) {
+        dismissSkeletonBannerForProject(proj);
+      }
+      syncEmptySkeletonBannerUI(proj, Boolean(proj));
+      if (els.emptySkeletonBanner) {
+        els.emptySkeletonBanner.classList.add("hidden");
+      }
+      syncMobileVisualViewport();
+    });
+  }
+
   function syncEmptySkeletonBannerUI(projName, inProject) {
     if (!els.emptySkeletonBanner) return;
     const isDesktopReadonly = Boolean(
       els.desktopReadonlyBanner && !els.desktopReadonlyBanner.classList.contains("hidden")
     );
     const pObj = inProject && projName ? findProjectMetaByName(projName) : null;
+    const dismissed = Boolean(projName && isSkeletonBannerDismissedForProject(projName));
     const show = Boolean(
       isAdminUser() &&
         inProject &&
         !isDesktopReadonly &&
+        !dismissed &&
         pObj &&
         pObj.is_self_hub !== true &&
         pObj.is_empty_skeleton === true &&
@@ -53092,6 +56502,872 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
     }
   }
 
+  // ===================== CONTEXT AGENTS (`hub_agents`, v=186) =====================
+  function getHubAgentById(agentId) {
+    const clean = String(agentId || "").trim();
+    if (!clean || !state.hubAgents || !Array.isArray(state.hubAgents.list)) return null;
+    return state.hubAgents.list.find((a) => a && String(a.id) === clean) || null;
+  }
+
+  function getProjectDefaultAgentIds(projectName) {
+    const clean = String(projectName || "").trim();
+    if (!clean) return [];
+    const low = clean.toLowerCase();
+    const mem = state.projectMemory && state.projectMemory.dataByProject
+      ? state.projectMemory.dataByProject.get(low)
+      : null;
+    if (mem && Array.isArray(mem.default_agent_ids)) {
+      return mem.default_agent_ids.map((x) => String(x || "").trim()).filter(Boolean);
+    }
+    const pObj = typeof findProjectMetaByName === "function" ? findProjectMetaByName(clean) : null;
+    if (pObj && Array.isArray(pObj.default_agent_ids)) {
+      return pObj.default_agent_ids.map((x) => String(x || "").trim()).filter(Boolean);
+    }
+    return [];
+  }
+
+  function resolveEffectiveChatAgentState() {
+    const ha = state.hubAgents || {};
+    const knownSet = new Set(
+      (Array.isArray(ha.list) ? ha.list : []).map((a) => String(a && a.id ? a.id : "")).filter(Boolean)
+    );
+    const filterKnown = (arr) => {
+      const clean = (Array.isArray(arr) ? arr : []).map((x) => String(x || "").trim()).filter(Boolean);
+      if (!ha.loaded) return clean;
+      return clean.filter((id) => knownSet.has(id));
+    };
+
+    if (state.activeChat) {
+      const kind = String(state.activeChat.kind || "chat");
+      const projName = kind === "project" ? String(state.activeChat.project_name || "").trim() : "";
+      const explicit = state.activeChat.active_agent_ids;
+      if (explicit === null || explicit === undefined) {
+        if (kind === "project" && projName) {
+          return {
+            ids: filterKnown(getProjectDefaultAgentIds(projName)),
+            inherited: true,
+            isProject: true,
+            projectName: projName,
+            hasExplicitOverride: false,
+          };
+        }
+        return {
+          ids: [],
+          inherited: false,
+          isProject: false,
+          projectName: "",
+          hasExplicitOverride: false,
+        };
+      }
+      return {
+        ids: filterKnown(explicit),
+        inherited: false,
+        isProject: kind === "project",
+        projectName: projName,
+        hasExplicitOverride: kind === "project",
+      };
+    }
+
+    // Draft (not yet created chat)
+    const isProjDraft = state.activeTab === "project" && Boolean(String(state.selectedProject || "").trim());
+    const draftProj = isProjDraft ? String(state.selectedProject || "").trim() : "";
+    if (Array.isArray(ha.draftOverride)) {
+      return {
+        ids: filterKnown(ha.draftOverride),
+        inherited: false,
+        isProject: isProjDraft,
+        projectName: draftProj,
+        hasExplicitOverride: isProjDraft,
+      };
+    }
+    if (isProjDraft) {
+      return {
+        ids: filterKnown(getProjectDefaultAgentIds(draftProj)),
+        inherited: true,
+        isProject: true,
+        projectName: draftProj,
+        hasExplicitOverride: false,
+      };
+    }
+    return {
+      ids: [],
+      inherited: false,
+      isProject: false,
+      projectName: "",
+      hasExplicitOverride: false,
+    };
+  }
+
+  function renderActiveAgentsBar() {
+    const ha = state.hubAgents;
+    if (!ha) return;
+    const eff = resolveEffectiveChatAgentState();
+    const activeAgents = eff.ids.map((id) => getHubAgentById(id)).filter(Boolean);
+    const hideControls = Boolean(state.viewingDesktopConv);
+
+    if (els.chatAgentsBtn) {
+      els.chatAgentsBtn.classList.toggle("hidden", hideControls);
+      els.chatAgentsBtn.classList.toggle("has-active-agents", activeAgents.length > 0);
+      els.chatAgentsBtn.title =
+        activeAgents.length > 0
+          ? `Контекстные агенты: ${activeAgents.map((a) => a.name).join(", ")}`
+          : "Контекстные агенты API и документации";
+    }
+    if (els.chatAgentsBtnCount) {
+      els.chatAgentsBtnCount.textContent = String(activeAgents.length);
+      els.chatAgentsBtnCount.classList.toggle("hidden", activeAgents.length === 0);
+    }
+    if (els.settingsAgentsCountBadge) {
+      const total = Array.isArray(ha.list) ? ha.list.length : 0;
+      els.settingsAgentsCountBadge.textContent = String(total);
+      els.settingsAgentsCountBadge.classList.toggle("is-muted", total === 0);
+    }
+    if (!els.activeAgentsBar) return;
+    if (hideControls || activeAgents.length === 0) {
+      els.activeAgentsBar.classList.add("hidden");
+      els.activeAgentsBar.innerHTML = "";
+      return;
+    }
+    els.activeAgentsBar.classList.remove("hidden");
+    els.activeAgentsBar.innerHTML = activeAgents
+      .map((ag) => {
+        const inhTitle = eff.inherited
+          ? "Подключён по умолчанию от проекта (нажмите × чтобы отключить только в этой вкладке)"
+          : "Подключён в этом чате (нажмите × чтобы отключить)";
+        return `
+          <span class="active-agent-chip ${eff.inherited ? "is-inherited" : ""}" title="${escapeHtml(inhTitle)}">
+            <span class="active-agent-chip-icon" aria-hidden="true">${escapeHtml(ag.icon || "🧩")}</span>
+            <span class="active-agent-chip-label">${escapeHtml(ag.name || ag.id)}</span>
+            ${eff.inherited ? `<span class="active-agent-chip-badge" title="От проекта">проект</span>` : ""}
+            <button type="button" class="active-agent-chip-remove" data-remove-active-agent="${escapeHtml(ag.id)}" aria-label="Отключить ${escapeHtml(ag.name || "")}" title="Отключить в этом диалоге">&times;</button>
+          </span>
+        `;
+      })
+      .join("");
+  }
+
+  async function loadHubAgents(opts = {}) {
+    if (!state.hubAgents) return [];
+    if (state.hubAgents.loading) return state.hubAgents.list;
+    state.hubAgents.loading = true;
+    try {
+      const res = await apiFetch("/api/agents");
+      if (res) {
+        state.hubAgents.list = Array.isArray(res.agents) ? res.agents : [];
+        state.hubAgents.presets = Array.isArray(res.presets) ? res.presets : [];
+        state.hubAgents.canUseStdio = Boolean(res.can_use_stdio);
+        state.hubAgents.loaded = true;
+        if (
+          state.hubAgents.list.length > 0 &&
+          (!state.hubAgents.testAgentId || !getHubAgentById(state.hubAgents.testAgentId))
+        ) {
+          state.hubAgents.testAgentId = state.hubAgents.list[0].id;
+        }
+      }
+      renderActiveAgentsBar();
+      if (state.hubAgents.popoverOpen) renderChatAgentsPopover();
+      if (els.agentsModal && !els.agentsModal.classList.contains("hidden")) {
+        renderAgentsModal();
+      }
+      if (els.projectMemoryModal && !els.projectMemoryModal.classList.contains("hidden")) {
+        renderProjectDefaultAgentsCard();
+      }
+      return state.hubAgents.list;
+    } catch (err) {
+      if (!opts.silent) showToast(`Не удалось загрузить агентов: ${err.message}`);
+      return state.hubAgents.list;
+    } finally {
+      state.hubAgents.loading = false;
+    }
+  }
+
+  async function applyChatAgentsSelection(nextIds, { inheritProject = false } = {}) {
+    if (!state.activeChatId || !state.activeChat) {
+      state.hubAgents.draftOverride = inheritProject ? null : (Array.isArray(nextIds) ? nextIds.slice() : []);
+      renderActiveAgentsBar();
+      if (state.hubAgents.popoverOpen) renderChatAgentsPopover();
+      return;
+    }
+    const cid = state.activeChatId;
+    const payload = inheritProject
+      ? { inherit_project: true }
+      : { agent_ids: Array.isArray(nextIds) ? nextIds : [], inherit_project: false };
+    try {
+      const res = await apiFetch(`/api/chats/${encodeURIComponent(cid)}/agents`, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
+      if (res && res.chat) {
+        updateCachedChatInState(res.chat);
+        if (state.activeChat && state.activeChat.id === res.chat.id) {
+          state.activeChat = Object.assign({}, state.activeChat, res.chat);
+        }
+      }
+      renderActiveAgentsBar();
+      if (state.hubAgents.popoverOpen) renderChatAgentsPopover();
+    } catch (err) {
+      showToast(`Ошибка обновления агентов чата: ${err.message}`);
+    }
+  }
+
+  async function toggleChatAgentById(agentId) {
+    const clean = String(agentId || "").trim();
+    if (!clean) return;
+    const eff = resolveEffectiveChatAgentState();
+    const cur = eff.ids.slice();
+    const idx = cur.indexOf(clean);
+    if (idx >= 0) cur.splice(idx, 1);
+    else cur.push(clean);
+    await applyChatAgentsSelection(cur, { inheritProject: false });
+  }
+
+  function closeChatAgentsPopover(opts = {}) {
+    if (state.hubAgents) state.hubAgents.popoverOpen = false;
+    els.chatAgentsPopover?.classList.add("hidden");
+    els.chatAgentsBtn?.setAttribute("aria-expanded", "false");
+    if (opts && opts.restoreFocus) {
+      try {
+        els.chatAgentsBtn?.focus();
+      } catch {}
+    }
+  }
+
+  function repositionChatAgentsPopover() {
+    if (!state.hubAgents || !state.hubAgents.popoverOpen) return;
+    if (!els.chatAgentsBtn || !els.chatAgentsPopover) return;
+    if (els.chatAgentsPopover.classList.contains("hidden")) return;
+    if (window.AgyUI && typeof window.AgyUI.positionPopover === "function") {
+      window.AgyUI.positionPopover(els.chatAgentsBtn, els.chatAgentsPopover, {
+        placement: "top-start",
+        offset: 8,
+      });
+      return;
+    }
+    const r = els.chatAgentsBtn.getBoundingClientRect();
+    const popRect = els.chatAgentsPopover.getBoundingClientRect();
+    const popW = Math.max(popRect.width || 320, 200);
+    const popH = Math.max(popRect.height || 200, 80);
+    els.chatAgentsPopover.style.left = Math.max(10, Math.min(r.left, window.innerWidth - popW - 10)) + "px";
+    els.chatAgentsPopover.style.top = Math.max(10, r.top - popH - 8) + "px";
+  }
+
+  function renderChatAgentsPopover() {
+    if (!els.chatAgentsPopover) return;
+    const list = Array.isArray(state.hubAgents.list) ? state.hubAgents.list : [];
+    const eff = resolveEffectiveChatAgentState();
+    const activeSet = new Set(eff.ids);
+    const scopeText = eff.isProject
+      ? eff.inherited
+        ? "От проекта"
+        : "Свой набор"
+      : "Для чата";
+    const scopeTitle = eff.isProject
+      ? eff.inherited
+        ? "Наследуется по умолчанию от настроек проекта"
+        : "Переопределено только для этой вкладки"
+      : "Действует только в этом чате";
+
+    const puzzleIconHtml =
+      '<svg class="ui-ico ui-ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">' +
+      '<path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.315 8.685a.98.98 0 0 1 .837-.276c.47.07.802.48.968.925a2.501 2.501 0 1 0 3.214-3.214c-.446-.166-.855-.497-.925-.968a.979.979 0 0 1 .276-.837l1.61-1.61a2.404 2.404 0 0 1 1.705-.707c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/>' +
+      "</svg>";
+    const settingsIconHtml =
+      (window.AgyUI && typeof window.AgyUI.icon === "function" && window.AgyUI.icon("settings", "ui-ico-xs")) ||
+      '<svg class="ui-ico ui-ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">' +
+      '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/>' +
+      '<circle cx="12" cy="12" r="3"/></svg>';
+
+    const itemsHtml = list.length
+      ? list
+          .map((ag) => {
+            const checked = activeSet.has(ag.id);
+            const metaParts = [];
+            if (Number(ag.docs_chunks_count || 0) > 0) {
+              metaParts.push(`${ag.docs_chunks_count} разд.`);
+            }
+            if (ag.has_external_mcp) {
+              metaParts.push(`MCP: ${ag.mcp_mode}`);
+            }
+            return `
+              <label class="cap-pop-item">
+                <input type="checkbox" data-toggle-chat-agent="${escapeHtml(ag.id)}" ${checked ? "checked" : ""} />
+                <span aria-hidden="true">${escapeHtml(ag.icon || "🧩")}</span>
+                <span class="cap-pop-item-info">
+                  <span class="cap-pop-item-name">${escapeHtml(ag.name || ag.id)}</span>
+                  ${metaParts.length ? `<span class="cap-pop-item-meta">${escapeHtml(metaParts.join(" · "))}</span>` : ""}
+                </span>
+              </label>
+            `;
+          })
+          .join("")
+      : `<div class="cap-pop-empty">Агенты ещё не добавлены. Откройте студию и выберите готовый шаблон в 1 клик.</div>`;
+
+    const resetBtnHtml =
+      eff.isProject && eff.hasExplicitOverride
+        ? `<button type="button" class="btn-secondary btn-xs" data-agents-pop-reset="1">↩ Как в проекте</button>`
+        : "";
+
+    els.chatAgentsPopover.innerHTML = `
+      <div class="cap-pop-head">
+        <span class="cap-pop-title">${puzzleIconHtml}<span>Контекстные агенты</span></span>
+        <span class="cap-pop-scope" title="${escapeHtml(scopeTitle)}">${escapeHtml(scopeText)}</span>
+      </div>
+      <div class="cap-pop-list">${itemsHtml}</div>
+      <div class="cap-pop-footer">
+        ${resetBtnHtml}
+        <button type="button" class="btn-secondary btn-xs" data-agents-pop-studio="1">${settingsIconHtml}<span>Настроить агентов…</span></button>
+      </div>
+    `;
+
+    if (
+      state.hubAgents &&
+      state.hubAgents.popoverOpen &&
+      !els.chatAgentsPopover.classList.contains("hidden")
+    ) {
+      repositionChatAgentsPopover();
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => repositionChatAgentsPopover());
+      }
+    }
+  }
+
+  async function toggleChatAgentsPopover() {
+    if (!els.chatAgentsPopover || !els.chatAgentsBtn) return;
+    if (state.hubAgents.popoverOpen && !els.chatAgentsPopover.classList.contains("hidden")) {
+      closeChatAgentsPopover();
+      return;
+    }
+    if (typeof closeModelPickerMenu === "function") closeModelPickerMenu();
+    if (typeof closeNewContextMenus === "function") closeNewContextMenus();
+    if (typeof closeChatMentionMenu === "function") closeChatMentionMenu();
+    if (!state.hubAgents.loaded) {
+      await loadHubAgents({ silent: true });
+    }
+    renderChatAgentsPopover();
+    els.chatAgentsPopover.classList.remove("hidden");
+    state.hubAgents.popoverOpen = true;
+    els.chatAgentsBtn.setAttribute("aria-expanded", "true");
+    repositionChatAgentsPopover();
+  }
+
+  function renderProjectDefaultAgentsCard() {
+    if (!els.projDefaultAgentsList) return;
+    const projName = String(state.projectMemory.activeProject || "").trim();
+    if (!projName) return;
+    const list = Array.isArray(state.hubAgents.list) ? state.hubAgents.list : [];
+    const selectedSet = new Set(getProjectDefaultAgentIds(projName));
+    if (list.length === 0) {
+      els.projDefaultAgentsList.innerHTML = `<div class="empty-list-hint">У вас пока нет созданных контекстных агентов. Нажмите «Каталог агентов →», чтобы подключить шаблоны в 1 клик.</div>`;
+      return;
+    }
+    els.projDefaultAgentsList.innerHTML = list
+      .map((ag) => {
+        const checked = selectedSet.has(ag.id);
+        const meta = `${Number(ag.docs_chunks_count || 0)} разд.${ag.has_external_mcp ? " · MCP" : ""}`;
+        return `
+          <label class="proj-default-agent-item">
+            <input type="checkbox" data-proj-default-agent="${escapeHtml(ag.id)}" ${checked ? "checked" : ""} />
+            <span aria-hidden="true">${escapeHtml(ag.icon || "🧩")}</span>
+            <span>${escapeHtml(ag.name || ag.id)}</span>
+            <span class="proj-default-agent-meta">${escapeHtml(meta)}</span>
+          </label>
+        `;
+      })
+      .join("");
+  }
+
+  async function saveProjectDefaultAgentsFromModal() {
+    const projName = String(state.projectMemory.activeProject || "").trim();
+    if (!projName || !els.projDefaultAgentsList) return;
+    const checkedIds = Array.from(
+      els.projDefaultAgentsList.querySelectorAll('input[data-proj-default-agent]:checked')
+    ).map((el) => String(el.getAttribute("data-proj-default-agent") || "").trim()).filter(Boolean);
+    if (els.saveProjDefaultAgentsBtn) els.saveProjDefaultAgentsBtn.disabled = true;
+    try {
+      const res = await apiFetch(`/api/projects/${encodeURIComponent(projName)}/agents`, {
+        method: "PUT",
+        body: JSON.stringify({ default_agent_ids: checkedIds }),
+      });
+      const savedIds = Array.isArray(res && res.default_agent_ids) ? res.default_agent_ids : checkedIds;
+      const low = projName.toLowerCase();
+      if (res && res.memory) {
+        state.projectMemory.dataByProject.set(low, res.memory);
+      }
+      const pObj = findProjectMetaByName(projName);
+      if (pObj) pObj.default_agent_ids = savedIds.slice();
+      if (els.projDefaultAgentsStatus) {
+        els.projDefaultAgentsStatus.textContent = `Сохранено агентов по умолчанию: ${savedIds.length}`;
+      }
+      renderActiveAgentsBar();
+      showToast(`✅ Агенты по умолчанию для «${projName}» сохранены`);
+    } catch (err) {
+      showToast(`Ошибка сохранения агентов проекта: ${err.message}`);
+    } finally {
+      if (els.saveProjDefaultAgentsBtn) els.saveProjDefaultAgentsBtn.disabled = false;
+    }
+  }
+
+  function syncAgentMcpEditorVisibility() {
+    if (!els.agentMcpModeSelect) return;
+    const mode = String(els.agentMcpModeSelect.value || "none");
+    if (els.agentMcpStdioOption) {
+      els.agentMcpStdioOption.disabled = !Boolean(state.hubAgents.canUseStdio || isAdminUser());
+    }
+    els.agentMcpHttpBox?.classList.toggle("hidden", mode !== "http");
+    els.agentMcpStdioBox?.classList.toggle("hidden", mode !== "stdio");
+  }
+
+  function resetAgentEditorForm() {
+    if (!state.hubAgents) return;
+    state.hubAgents.editingId = "";
+    if (els.agentEditIdInput) els.agentEditIdInput.value = "";
+    if (els.agentEditorHeading) els.agentEditorHeading.textContent = "Создать своего агента";
+    if (els.agentResetFormBtn) els.agentResetFormBtn.classList.add("hidden");
+    if (els.agentIconInput) els.agentIconInput.value = "🧩";
+    if (els.agentNameInput) els.agentNameInput.value = "";
+    if (els.agentDescInput) els.agentDescInput.value = "";
+    if (els.agentAutoSyncSelect) els.agentAutoSyncSelect.value = "0";
+    if (els.agentSystemPromptInput) els.agentSystemPromptInput.value = "";
+    if (els.agentDocUrlsInput) els.agentDocUrlsInput.value = "";
+    if (els.agentManualDocsInput) els.agentManualDocsInput.value = "";
+    if (els.agentMcpModeSelect) els.agentMcpModeSelect.value = "none";
+    if (els.agentMcpUrlInput) els.agentMcpUrlInput.value = "";
+    if (els.agentMcpHeadersInput) els.agentMcpHeadersInput.value = "";
+    if (els.agentMcpCommandInput) els.agentMcpCommandInput.value = "";
+    if (els.agentMcpArgsInput) els.agentMcpArgsInput.value = "";
+    if (els.agentMcpEnvInput) els.agentMcpEnvInput.value = "";
+    if (els.agentMcpCurrentHint) {
+      els.agentMcpCurrentHint.textContent = "";
+      els.agentMcpCurrentHint.classList.add("hidden");
+    }
+    if (els.agentEditorStatus) els.agentEditorStatus.textContent = "";
+    syncAgentMcpEditorVisibility();
+  }
+
+  function loadAgentIntoEditor(agent) {
+    if (!agent) return;
+    state.hubAgents.editingId = String(agent.id || "");
+    if (els.agentEditIdInput) els.agentEditIdInput.value = state.hubAgents.editingId;
+    if (els.agentEditorHeading) els.agentEditorHeading.textContent = `Редактирование: ${agent.name}`;
+    if (els.agentResetFormBtn) els.agentResetFormBtn.classList.remove("hidden");
+    if (els.agentIconInput) els.agentIconInput.value = agent.icon || "🧩";
+    if (els.agentNameInput) els.agentNameInput.value = agent.name || "";
+    if (els.agentDescInput) els.agentDescInput.value = agent.description || "";
+    if (els.agentAutoSyncSelect) els.agentAutoSyncSelect.value = String(agent.auto_sync_hours || 0);
+    if (els.agentSystemPromptInput) els.agentSystemPromptInput.value = agent.system_prompt || "";
+    if (els.agentDocUrlsInput) {
+      els.agentDocUrlsInput.value = Array.isArray(agent.doc_urls) ? agent.doc_urls.join("\n") : "";
+    }
+    if (els.agentManualDocsInput) els.agentManualDocsInput.value = agent.manual_docs_md || "";
+    const mode = String(agent.mcp_mode || "none");
+    if (els.agentMcpModeSelect) els.agentMcpModeSelect.value = mode;
+    const summ = agent.mcp_summary || {};
+    if (els.agentMcpUrlInput) els.agentMcpUrlInput.value = summ.url_display ? summ.url_display.replace(/\?•••$/, "") : "";
+    if (els.agentMcpHeadersInput) els.agentMcpHeadersInput.value = "";
+    if (els.agentMcpCommandInput) els.agentMcpCommandInput.value = summ.command || "";
+    if (els.agentMcpArgsInput) {
+      els.agentMcpArgsInput.value = Array.isArray(summ.args) ? summ.args.join("\n") : "";
+    }
+    if (els.agentMcpEnvInput) els.agentMcpEnvInput.value = "";
+    if (els.agentMcpCurrentHint) {
+      if (summ.configured && summ.summary) {
+        els.agentMcpCurrentHint.textContent = `Текущий MCP: ${summ.summary} (секреты скрыты и сохранятся при пустом поле)`;
+        els.agentMcpCurrentHint.classList.remove("hidden");
+      } else {
+        els.agentMcpCurrentHint.textContent = "";
+        els.agentMcpCurrentHint.classList.add("hidden");
+      }
+    }
+    if (els.agentEditorStatus) els.agentEditorStatus.textContent = "";
+    syncAgentMcpEditorVisibility();
+    els.agentEditorForm?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  function renderAgentsModal() {
+    const ha = state.hubAgents;
+    if (!ha) return;
+    if (els.agentPresetsBar) {
+      const presets = Array.isArray(ha.presets) ? ha.presets : [];
+      els.agentPresetsBar.innerHTML = presets
+        .map(
+          (p) => `
+            <button type="button" class="agent-preset-btn" data-create-agent-preset="${escapeHtml(p.preset_id)}" title="Добавить пресет «${escapeHtml(p.name)}» в 1 клик">
+              <span class="agent-preset-title">${escapeHtml(p.icon || "🧩")} ${escapeHtml(p.name)}</span>
+              <span class="agent-preset-desc">${escapeHtml(p.description || "")}</span>
+            </button>
+          `
+        )
+        .join("");
+    }
+    const list = Array.isArray(ha.list) ? ha.list : [];
+    if (els.agentsCatalogList) {
+      if (list.length === 0) {
+        els.agentsCatalogList.innerHTML = `<div class="empty-list-hint">Пока нет ни одного агента. Нажмите на любой готовый шаблон выше или создайте своего ниже.</div>`;
+      } else {
+        els.agentsCatalogList.innerHTML = list
+          .map((ag) => {
+            const syncing = ha.syncingIds && ha.syncingIds.has(ag.id);
+            const syncLabel = ag.last_synced_at
+              ? `синхр. ${formatShortDate(ag.last_synced_at)}`
+              : "локальный справочник";
+            const mcpBadge = ag.has_external_mcp
+              ? `<span class="or-mini-pill">MCP: ${escapeHtml(ag.mcp_mode)}</span>`
+              : "";
+            const errHtml = ag.last_sync_error
+              ? `<div class="agent-catalog-err">⚠️ ${escapeHtml(ag.last_sync_error)}</div>`
+              : "";
+            return `
+              <div class="agent-catalog-row">
+                <div class="agent-catalog-main">
+                  <div class="agent-catalog-title-row">
+                    <span class="agent-catalog-name">${escapeHtml(ag.icon || "🧩")} ${escapeHtml(ag.name || ag.id)}</span>
+                    <span class="or-mini-pill is-muted">${Number(ag.docs_chunks_count || 0)} разд.</span>
+                    ${mcpBadge}
+                  </div>
+                  <div class="agent-catalog-meta">${escapeHtml(syncLabel)}${Array.isArray(ag.doc_urls) && ag.doc_urls.length ? ` · ${ag.doc_urls.length} URL` : ""}</div>
+                  ${errHtml}
+                </div>
+                <div class="agent-catalog-actions">
+                  <button type="button" class="btn-secondary btn-xs" data-sync-agent="${escapeHtml(ag.id)}" ${syncing ? "disabled" : ""} title="Скачать doc_urls через Xray и переиндексировать FTS5">${syncing ? "⏳…" : "🔄 Обновить"}</button>
+                  <button type="button" class="btn-secondary btn-xs" data-edit-agent="${escapeHtml(ag.id)}" title="Изменить агента">✏️ Изменить</button>
+                  <button type="button" class="btn-danger-outline btn-xs" data-delete-agent="${escapeHtml(ag.id)}" title="Удалить агента">🗑 Удалить</button>
+                </div>
+              </div>
+            `;
+          })
+          .join("");
+      }
+    }
+    if (els.agentTestSearchSelect) {
+      if (list.length === 0) {
+        els.agentTestSearchSelect.innerHTML = `<option value="">Нет агентов</option>`;
+        els.agentTestSearchSelect.disabled = true;
+      } else {
+        els.agentTestSearchSelect.disabled = false;
+        els.agentTestSearchSelect.innerHTML = list
+          .map(
+            (ag) =>
+              `<option value="${escapeHtml(ag.id)}" ${ag.id === ha.testAgentId ? "selected" : ""}>${escapeHtml(ag.icon || "🧩")} ${escapeHtml(ag.name)}</option>`
+          )
+          .join("");
+        if (!ha.testAgentId || !getHubAgentById(ha.testAgentId)) {
+          ha.testAgentId = list[0].id;
+        }
+        els.agentTestSearchSelect.value = ha.testAgentId;
+      }
+    }
+    syncAgentMcpEditorVisibility();
+  }
+
+  async function openAgentsModal(focusAgentId = "") {
+    if (!els.agentsModal) return;
+    closeChatAgentsPopover();
+    els.settingsModal?.classList.add("hidden");
+    els.agentsModal.classList.remove("hidden");
+    if (els.agentTestSearchResults) els.agentTestSearchResults.innerHTML = "";
+    await loadHubAgents({ silent: false });
+    if (focusAgentId) {
+      const target = getHubAgentById(focusAgentId);
+      if (target) {
+        state.hubAgents.testAgentId = target.id;
+        loadAgentIntoEditor(target);
+      }
+    } else if (!state.hubAgents.editingId) {
+      resetAgentEditorForm();
+    }
+    renderAgentsModal();
+  }
+
+  async function createAgentFromPreset(presetId) {
+    const pid = String(presetId || "").trim();
+    if (!pid) return;
+    try {
+      const res = await apiFetch("/api/agents", {
+        method: "POST",
+        body: JSON.stringify({ preset_id: pid }),
+      });
+      await loadHubAgents({ silent: true });
+      if (res && res.agent) {
+        state.hubAgents.testAgentId = res.agent.id;
+        showToast(`✅ Агент «${res.agent.name}» добавлен (${res.agent.docs_chunks_count || 0} разд.)`);
+      }
+      renderAgentsModal();
+    } catch (err) {
+      showToast(`Ошибка создания шаблона: ${err.message}`);
+    }
+  }
+
+  async function syncHubAgentFromModal(agentId) {
+    const clean = String(agentId || "").trim();
+    if (!clean || state.hubAgents.syncingIds.has(clean)) return;
+    state.hubAgents.syncingIds.add(clean);
+    renderAgentsModal();
+    try {
+      const res = await apiFetch(`/api/agents/${encodeURIComponent(clean)}/sync`, {
+        method: "POST",
+      });
+      await loadHubAgents({ silent: true });
+      const cnt = Number((res && res.chunks_count) || 0);
+      const failed = Array.isArray(res && res.failed_urls) ? res.failed_urls.length : 0;
+      showToast(
+        failed > 0
+          ? `⚠️ Обновлено частично (${cnt} разд., ошибок URL: ${failed})`
+          : `✅ База агента обновлена (${cnt} разд.)`
+      );
+    } catch (err) {
+      showToast(`Ошибка синхронизации агента: ${err.message}`);
+    } finally {
+      state.hubAgents.syncingIds.delete(clean);
+      renderAgentsModal();
+    }
+  }
+
+  async function deleteHubAgentFromModal(agentId) {
+    const ag = getHubAgentById(agentId);
+    if (!ag) return;
+    const confirmed = await askUserConfirm({
+      title: "Удалить контекстного агента?",
+      message: `Агент «${ag.name}» и все его индексированные разделы (${ag.docs_chunks_count || 0}) будут удалены из каталога, чатов и настроек проектов.`,
+      confirmLabel: "Удалить",
+      danger: true,
+    });
+    if (!confirmed) return;
+    try {
+      await apiFetch(`/api/agents/${encodeURIComponent(ag.id)}`, { method: "DELETE" });
+      if (state.hubAgents.editingId === ag.id) resetAgentEditorForm();
+      await loadHubAgents({ silent: true });
+      showToast(`🗑 Агент «${ag.name}» удалён`);
+    } catch (err) {
+      showToast(`Ошибка удаления агента: ${err.message}`);
+    }
+  }
+
+  async function runAgentTestSearch() {
+    if (!els.agentTestSearchInput || !els.agentTestSearchResults) return;
+    const aid = String(
+      (els.agentTestSearchSelect && els.agentTestSearchSelect.value) || state.hubAgents.testAgentId || ""
+    ).trim();
+    const query = String(els.agentTestSearchInput.value || "").trim();
+    if (!aid) {
+      els.agentTestSearchResults.innerHTML = `<div class="empty-list-hint">Сначала добавьте хотя бы одного агента.</div>`;
+      return;
+    }
+    if (!query) {
+      els.agentTestSearchResults.innerHTML = `<div class="empty-list-hint">Введите метод, эндпоинт или ключевое слово.</div>`;
+      return;
+    }
+    state.hubAgents.testAgentId = aid;
+    els.agentTestSearchResults.innerHTML = `<div class="empty-list-hint">Поиск…</div>`;
+    try {
+      const res = await apiFetch(`/api/agents/${encodeURIComponent(aid)}/search`, {
+        method: "POST",
+        body: JSON.stringify({ query, limit: 6 }),
+      });
+      const hits = Array.isArray(res && res.results) ? res.results : [];
+      if (hits.length === 0) {
+        els.agentTestSearchResults.innerHTML = `<div class="empty-list-hint">Ничего не найдено по запросу «${escapeHtml(query)}».</div>`;
+        return;
+      }
+      els.agentTestSearchResults.innerHTML = hits
+        .map(
+          (h) => `
+            <div class="agent-search-hit">
+              <div class="agent-search-hit-head">#${Number(h.chunk_id || 0)} · ${escapeHtml(h.title || h.section_key || "")} <span class="field-hint-inline">(${escapeHtml(h.source_label || "")})</span></div>
+              <div class="agent-search-hit-snippet">${escapeHtml(h.snippet || "")}</div>
+            </div>
+          `
+        )
+        .join("");
+    } catch (err) {
+      els.agentTestSearchResults.innerHTML = `<div class="agent-catalog-err">Ошибка поиска: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function parseKeyValueLines(rawText, sep) {
+    const out = {};
+    for (const ln of String(rawText || "").split(/\r?\n/)) {
+      const s = ln.trim();
+      if (!s) continue;
+      const idx = s.indexOf(sep);
+      if (idx <= 0) continue;
+      const k = s.slice(0, idx).trim();
+      const v = s.slice(idx + 1).trim();
+      if (k) out[k] = v;
+    }
+    return out;
+  }
+
+  async function saveAgentFromEditor(e) {
+    if (e && typeof e.preventDefault === "function") e.preventDefault();
+    if (state.hubAgents.saving) return;
+    const editId = String((els.agentEditIdInput && els.agentEditIdInput.value) || "").trim();
+    const name = String((els.agentNameInput && els.agentNameInput.value) || "").trim();
+    if (!name) {
+      showToast("Укажите название агента");
+      return;
+    }
+    const mode = String((els.agentMcpModeSelect && els.agentMcpModeSelect.value) || "none");
+    const docUrls = String((els.agentDocUrlsInput && els.agentDocUrlsInput.value) || "")
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const payload = {
+      name,
+      icon: String((els.agentIconInput && els.agentIconInput.value) || "🧩").trim() || "🧩",
+      description: String((els.agentDescInput && els.agentDescInput.value) || "").trim(),
+      auto_sync_hours: Number((els.agentAutoSyncSelect && els.agentAutoSyncSelect.value) || 0),
+      system_prompt: String((els.agentSystemPromptInput && els.agentSystemPromptInput.value) || ""),
+      doc_urls: docUrls,
+      manual_docs_md: String((els.agentManualDocsInput && els.agentManualDocsInput.value) || ""),
+      mcp_mode: mode,
+    };
+    if (mode === "http") {
+      const mcpUrl = String((els.agentMcpUrlInput && els.agentMcpUrlInput.value) || "").trim();
+      const hdrText = String((els.agentMcpHeadersInput && els.agentMcpHeadersInput.value) || "").trim();
+      const mcpCfg = { url: mcpUrl };
+      if (hdrText) mcpCfg.headers = parseKeyValueLines(hdrText, ":");
+      payload.mcp_config = mcpCfg;
+    } else if (mode === "stdio") {
+      const cmd = String((els.agentMcpCommandInput && els.agentMcpCommandInput.value) || "").trim();
+      const args = String((els.agentMcpArgsInput && els.agentMcpArgsInput.value) || "")
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const envText = String((els.agentMcpEnvInput && els.agentMcpEnvInput.value) || "").trim();
+      const mcpCfg = { command: cmd, args };
+      if (envText) mcpCfg.env = parseKeyValueLines(envText, "=");
+      payload.mcp_config = mcpCfg;
+    }
+
+    state.hubAgents.saving = true;
+    if (els.agentSaveBtn) els.agentSaveBtn.disabled = true;
+    if (els.agentEditorStatus) els.agentEditorStatus.textContent = "Сохранение…";
+    try {
+      const url = editId ? `/api/agents/${encodeURIComponent(editId)}` : "/api/agents";
+      const method = editId ? "PUT" : "POST";
+      const res = await apiFetch(url, { method, body: JSON.stringify(payload) });
+      await loadHubAgents({ silent: true });
+      if (res && res.agent) {
+        state.hubAgents.testAgentId = res.agent.id;
+      }
+      resetAgentEditorForm();
+      renderAgentsModal();
+      showToast(editId ? "✅ Агент обновлён" : "✅ Контекстный агент создан");
+    } catch (err) {
+      if (els.agentEditorStatus) els.agentEditorStatus.textContent = `Ошибка: ${err.message}`;
+      showToast(`Ошибка сохранения агента: ${err.message}`);
+    } finally {
+      state.hubAgents.saving = false;
+      if (els.agentSaveBtn) els.agentSaveBtn.disabled = false;
+    }
+  }
+
+  let hubAgentsEventsBound = false;
+  function bindHubAgentsEvents() {
+    if (hubAgentsEventsBound) return;
+    hubAgentsEventsBound = true;
+    els.chatAgentsBtn?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      void toggleChatAgentsPopover();
+    });
+    els.activeAgentsBar?.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-remove-active-agent]");
+      if (!btn) return;
+      const aid = String(btn.getAttribute("data-remove-active-agent") || "").trim();
+      if (aid) void toggleChatAgentById(aid);
+    });
+    els.chatAgentsPopover?.addEventListener("change", (e) => {
+      const chk = e.target.closest("[data-toggle-chat-agent]");
+      if (!chk) return;
+      const aid = String(chk.getAttribute("data-toggle-chat-agent") || "").trim();
+      if (aid) void toggleChatAgentById(aid);
+    });
+    els.chatAgentsPopover?.addEventListener("click", (e) => {
+      if (e.target.closest("[data-agents-pop-reset]")) {
+        void applyChatAgentsSelection([], { inheritProject: true });
+        return;
+      }
+      if (e.target.closest("[data-agents-pop-studio]")) {
+        void openAgentsModal();
+      }
+    });
+    document.addEventListener("click", (e) => {
+      if (!state.hubAgents || !state.hubAgents.popoverOpen) return;
+      if (e.target.closest("#chatAgentsPopover, #chatAgentsBtn")) return;
+      closeChatAgentsPopover();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.defaultPrevented || e.key !== "Escape") return;
+      if (!state.hubAgents || !state.hubAgents.popoverOpen) return;
+      if (!els.chatAgentsPopover || els.chatAgentsPopover.classList.contains("hidden")) return;
+      e.preventDefault();
+      closeChatAgentsPopover({ restoreFocus: true });
+    });
+    const handleChatAgentsViewportUpdate = () => {
+      if (!state.hubAgents || !state.hubAgents.popoverOpen) return;
+      if (!els.chatAgentsPopover || els.chatAgentsPopover.classList.contains("hidden")) return;
+      repositionChatAgentsPopover();
+    };
+    window.addEventListener("resize", handleChatAgentsViewportUpdate);
+    if (window.visualViewport && typeof window.visualViewport.addEventListener === "function") {
+      window.visualViewport.addEventListener("resize", handleChatAgentsViewportUpdate);
+      window.visualViewport.addEventListener("scroll", handleChatAgentsViewportUpdate);
+    }
+
+    els.openAgentsModalFromSettingsBtn?.addEventListener("click", () => {
+      void openAgentsModal();
+    });
+    els.openAgentsModalFromProjBtn?.addEventListener("click", () => {
+      void openAgentsModal();
+    });
+    els.saveProjDefaultAgentsBtn?.addEventListener("click", () => {
+      void saveProjectDefaultAgentsFromModal();
+    });
+    els.agentNewCustomBtn?.addEventListener("click", () => {
+      resetAgentEditorForm();
+      els.agentNameInput?.focus();
+    });
+    els.agentResetFormBtn?.addEventListener("click", resetAgentEditorForm);
+    els.agentMcpModeSelect?.addEventListener("change", syncAgentMcpEditorVisibility);
+    els.agentEditorForm?.addEventListener("submit", saveAgentFromEditor);
+
+    els.agentPresetsBar?.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-create-agent-preset]");
+      if (!btn) return;
+      void createAgentFromPreset(btn.getAttribute("data-create-agent-preset"));
+    });
+    els.agentsCatalogList?.addEventListener("click", (e) => {
+      const syncBtn = e.target.closest("[data-sync-agent]");
+      if (syncBtn) {
+        void syncHubAgentFromModal(syncBtn.getAttribute("data-sync-agent"));
+        return;
+      }
+      const editBtn = e.target.closest("[data-edit-agent]");
+      if (editBtn) {
+        const ag = getHubAgentById(editBtn.getAttribute("data-edit-agent"));
+        if (ag) loadAgentIntoEditor(ag);
+        return;
+      }
+      const delBtn = e.target.closest("[data-delete-agent]");
+      if (delBtn) {
+        void deleteHubAgentFromModal(delBtn.getAttribute("data-delete-agent"));
+      }
+    });
+    els.agentTestSearchSelect?.addEventListener("change", () => {
+      state.hubAgents.testAgentId = String(els.agentTestSearchSelect.value || "");
+    });
+    els.agentTestSearchBtn?.addEventListener("click", () => {
+      void runAgentTestSearch();
+    });
+    els.agentTestSearchInput?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        void runAgentTestSearch();
+      }
+    });
+  }
+
   // ===================== INIT =====================
   async function init() {
     try {
@@ -53106,6 +57382,11 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
       bindClaudeEvents();
     } catch (e) {
       console.warn("Claude UI bind failed", e);
+    }
+    try {
+      bindHubAgentsEvents();
+    } catch (e) {
+      console.warn("Context Agents UI bind failed", e);
     }
 
     if ("serviceWorker" in navigator) {
@@ -53316,6 +57597,8 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
       stopLiveAssistantElapsedTimer,
       updateSingleAssistantDom,
       buildClipboardPayloadFromElement,
+      getSourceChatIdsForHandoffTarget,
+      findStagedHqDraftTargetChat,
       findTargetHqChatForReturn,
       hasAnyHqReturnSentFromChat,
       computeSidebarChatVisualSig,
@@ -53349,6 +57632,11 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
       syncHostServicesHeaderIndicator,
       canUserMutateProjectGit,
       isSelfHubProject,
+      canUserViewProjectEnv,
+      canUserEditProjectEnv,
+      classifyProtectedMediaLink,
+      handleProtectedHubFileLinkClick,
+      formatPulseSummaryText,
       askUserConfirm,
       hasOpenModalBackdrop,
       hideMsgSelectionToolbar,
@@ -53459,8 +57747,47 @@ registerProcessor("hub-pcm16-proc", HubPcm16Processor);
       startLiveSpeechRecognition,
       startLiveVoiceCall,
       stopLiveVoiceCall,
+      parseNativeAudioBinaryFrame,
+      handleNativeAudioBinaryFrame,
+      handleNativeVoiceJsonMessage,
+      renderNativeAudioSettingsCard,
+      saveNativeAudioSettingsConfig,
+      openNativeAudioSettingsShortcut,
+      loadLiveVoiceCapabilities,
+      populateLiveVoiceModelSelect,
+      syncLiveVoiceControlsUI,
       resolveServerAsrEngine,
       isMobileSpeechDevice,
+      showToast,
+      syncEmptySkeletonBannerUI,
+      bindEmptySkeletonBannerEvents,
+      isSkeletonBannerDismissedForProject,
+      dismissSkeletonBannerForProject,
+      syncMobileVisualViewport,
+      resizePromptInput,
+      setupWorkspaceLayoutObservers,
+      resolveMsgStartJumpTarget,
+      updateScrollMsgStartBtnState,
+      jumpToCurrentMessageStart,
+      toggleChatAgentsPopover,
+      closeChatAgentsPopover,
+      renderChatAgentsPopover,
+      repositionChatAgentsPopover,
+      renderActiveAgentsBar,
+      bindHubAgentsEvents,
+      MAX_REFERENCED_CHATS,
+      MAX_PENDING_HQ_RETURNS,
+      MAX_MENTION_MENU_ITEMS,
+      selectReferencedChatFromMention,
+      renderChatMentionMenu,
+      findMatchingOptimisticUserIdx,
+      reconcileMessagesDomIncrementally,
+      buildMessageCodeHandoffsInnerHtml,
+      refreshAllHandoffChipsLive,
+      appendTextDeltaWithBaseLen,
+      renderSidebarSafe,
+      refreshChatOutline,
+      openChatOutline,
       els,
       state,
     };

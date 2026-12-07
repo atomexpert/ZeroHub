@@ -94,7 +94,7 @@ echo "==> Проверка песочницы под UID:GID ${TEST_UID}:${TEST_
     -v "${TMP_WS}:/workspace" \
     -w /workspace \
     "${IMAGE_TAG}" \
-    bash -lc 'id && touch /workspace/.write_ok && rm -f /workspace/.write_ok && node -v && pnpm -v && python3 -c "import openpyxl, requests, bs4, yaml; print(\"py-libs-ok\")" && rustc --version && git --version'
+    bash -lc 'id && touch /workspace/.write_ok && rm -f /workspace/.write_ok && node -v && pnpm -v && python3 -c "import openpyxl, requests, bs4, yaml; print(\"py-libs-ok\")" && pytest --version && rustc --version && git --version && (git -C /workspace status >/dev/null 2>&1 || git config --get-all safe.directory | grep -Fx "*")'
 
 echo " [OK] Linux UID/GID, запись в /workspace и все инструменты проверены"
 

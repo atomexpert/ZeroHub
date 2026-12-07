@@ -1,11 +1,11 @@
-const CACHE_NAME = "agy-hub-v170";
+const CACHE_NAME = "agy-hub-v195";
 const SHELL_ASSETS = [
   "/",
   "/manifest.json",
-  "/static/styles.css?v=170",
-  "/static/ui-system.css?v=170",
-  "/static/ui-shell.js?v=170",
-  "/static/app.js?v=170",
+  "/static/styles.css?v=195",
+  "/static/ui-system.css?v=195",
+  "/static/ui-shell.js?v=195",
+  "/static/app.js?v=195",
   "/static/icon.svg",
   "/static/icon-192.png",
   "/static/icon-512.png",

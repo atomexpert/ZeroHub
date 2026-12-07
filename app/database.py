@@ -681,8 +681,8 @@ def verify_secret(candidate: str, stored_hash: str) -> bool:
 # на каждый `aiosqlite.connect`). Пул привязан к каноническому пути DB_PATH и к
 # текущему Event Loop (между тестами pytest loop меняется — пул пересоздаётся).
 # ---------------------------------------------------------------------------
-_DB_POOL_MAX_SIZE = 4
-_DB_POOL_ACQUIRE_TIMEOUT_SEC = 5.0
+_DB_POOL_MAX_SIZE = 6
+_DB_POOL_ACQUIRE_TIMEOUT_SEC = 0.5
 _DB_CONN_PRAGMAS: tuple[str, ...] = (
     "PRAGMA journal_mode=WAL;",
     "PRAGMA synchronous=NORMAL;",
@@ -700,6 +700,7 @@ _pool_generation: int = 0
 _idle_conns: list[aiosqlite.Connection] = []
 _all_conns: set[aiosqlite.Connection] = set()
 _overflow_conns: set[aiosqlite.Connection] = set()
+_live_open_conns: "weakref.WeakSet[aiosqlite.Connection]" = weakref.WeakSet()
 _conn_generation: "weakref.WeakKeyDictionary[aiosqlite.Connection, int]" = weakref.WeakKeyDictionary()
 _DB_CONN_DEPTH: contextvars.ContextVar[int] = contextvars.ContextVar("hub_db_conn_depth", default=0)
 _RESOLVED_DB_PATH_MEMO: tuple[str, str] = ("", "")
@@ -764,14 +765,17 @@ async def _safe_close_conn(conn: aiosqlite.Connection) -> None:
 
 
 async def _open_pooled_conn(path: str) -> aiosqlite.Connection:
-    conn = aiosqlite.connect(path, timeout=15.0, factory=_HubTrackedSqliteConnection)
+    conn = aiosqlite.connect(
+        path, timeout=15.0, factory=_HubTrackedSqliteConnection, check_same_thread=False
+    )
+    _live_open_conns.add(conn)
     try:
         # Поток пула не должен блокировать завершение интерпретатора.
         conn._thread.daemon = True  # type: ignore[attr-defined]
     except Exception:
         pass
-    await conn
     try:
+        await conn
         for pragma in _DB_CONN_PRAGMAS:
             try:
                 await conn.execute(pragma)
@@ -924,7 +928,7 @@ def _clear_db_memory_caches() -> None:
 
 async def close_db_pool() -> None:
     """Закрывает все соединения пула и очищает in-memory кэши БД (lifespan / автотесты)."""
-    conns = list(_idle_conns) + list(_all_conns) + list(_overflow_conns)
+    conns = list(_idle_conns) + list(_all_conns) + list(_overflow_conns) + list(_live_open_conns)
     _reset_pool_state_locked("", None)
     _overflow_conns.clear()
     _clear_db_memory_caches()
@@ -934,26 +938,83 @@ async def close_db_pool() -> None:
             continue
         seen.add(id(c))
         await _safe_close_conn(c)
+        _live_open_conns.discard(c)
 
 
 def close_db_pool_sync(timeout: float = 5.0) -> None:
     """Синхронное закрытие пула без Event Loop (tearDown legacy-тестов на Windows)."""
-    conns = list(_idle_conns) + list(_all_conns) + list(_overflow_conns)
-    _reset_pool_state_locked("", None)
-    _overflow_conns.clear()
-    _clear_db_memory_caches()
+    import gc
+
     seen: set[int] = set()
-    for c in conns:
-        if id(c) in seen:
-            continue
-        seen.add(id(c))
-        try:
-            c.stop()
-        except Exception:
-            pass
-        th = getattr(c, "_thread", None)
-        if th is not None and th.is_alive():
-            th.join(timeout)
+    closed_any = False
+    for _pass in range(2):
+        conns = list(_idle_conns) + list(_all_conns) + list(_overflow_conns) + list(_live_open_conns)
+        _reset_pool_state_locked("", None)
+        _overflow_conns.clear()
+        _clear_db_memory_caches()
+        batch_had_item = False
+        for c in conns:
+            if id(c) in seen:
+                continue
+            seen.add(id(c))
+            batch_had_item = True
+            closed_any = True
+            th = getattr(c, "_thread", None)
+            tx_live = getattr(c, "_tx", None)
+            if th is not None and th.is_alive() and tx_live is not None:
+                try:
+                    import aiosqlite.core as _ac
+
+                    stop_sentinel = getattr(_ac, "_STOP_RUNNING_SENTINEL", None)
+                    c._running = False  # type: ignore[attr-defined]
+
+                    def _close_and_stop_no_loop(_conn=c, _sent=stop_sentinel):
+                        raw_c = getattr(_conn, "_connection", None)
+                        if raw_c is not None:
+                            try:
+                                raw_c.close()
+                            finally:
+                                _conn._connection = None  # type: ignore[attr-defined]
+                        return _sent
+
+                    tx_live.put_nowait((None, _close_and_stop_no_loop))
+                except Exception:
+                    try:
+                        c.stop()
+                    except Exception:
+                        pass
+            else:
+                try:
+                    c.stop()
+                except Exception:
+                    pass
+            if th is not None and th.is_alive():
+                th.join(timeout)
+            if th is None or not th.is_alive():
+                raw_conn = getattr(c, "_connection", None)
+                if raw_conn is not None:
+                    try:
+                        raw_conn.close()
+                    except Exception:
+                        pass
+                    try:
+                        c._connection = None  # type: ignore[attr-defined]
+                    except Exception:
+                        pass
+                    raw_conn = None
+                tx = getattr(c, "_tx", None)
+                if tx is not None:
+                    try:
+                        while not tx.empty():
+                            tx.get_nowait()
+                    except Exception:
+                        pass
+            _live_open_conns.discard(c)
+        conns.clear()
+        if not batch_had_item:
+            break
+    if closed_any:
+        gc.collect()
 
 
 async def _ensure_column(
@@ -1039,6 +1100,7 @@ async def init_db() -> None:
                 compacted_count INTEGER NOT NULL DEFAULT 0,
                 is_archived INTEGER NOT NULL DEFAULT 0,
                 archived_at TEXT NOT NULL DEFAULT '',
+                active_agent_ids_json TEXT DEFAULT NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -1056,6 +1118,7 @@ async def init_db() -> None:
                 role TEXT NOT NULL,
                 content TEXT NOT NULL DEFAULT '',
                 thinking TEXT NOT NULL DEFAULT '',
+                has_thinking INTEGER NOT NULL DEFAULT 0,
                 tool_calls_json TEXT NOT NULL DEFAULT '[]',
                 attachments_json TEXT NOT NULL DEFAULT '[]',
                 model TEXT NOT NULL DEFAULT '',
@@ -1094,6 +1157,7 @@ async def init_db() -> None:
                 extra_dirs_json TEXT NOT NULL DEFAULT '[]',
                 migrated_from_paths_json TEXT NOT NULL DEFAULT '[]',
                 disable_default_guardrails INTEGER NOT NULL DEFAULT 0,
+                default_agent_ids_json TEXT NOT NULL DEFAULT '[]',
                 updated_at TEXT NOT NULL
             );
 
@@ -1108,6 +1172,8 @@ async def init_db() -> None:
                 is_enabled INTEGER NOT NULL DEFAULT 1,
                 default_model TEXT NOT NULL DEFAULT '',
                 custom_rules TEXT NOT NULL DEFAULT '',
+                agent_rules TEXT NOT NULL DEFAULT '',
+                pinned_models_json TEXT NOT NULL DEFAULT '',
                 max_price_per_m REAL NOT NULL DEFAULT 0.0,
                 daily_spend_limit_usd REAL NOT NULL DEFAULT 0.0,
                 smart_titles_enabled INTEGER NOT NULL DEFAULT 0,
@@ -1115,6 +1181,20 @@ async def init_db() -> None:
                 cached_status_json TEXT NOT NULL DEFAULT '{}',
                 cached_at TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS user_live_audio_configs (
+                user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                is_enabled INTEGER NOT NULL DEFAULT 1,
+                gemini_key_encrypted TEXT NOT NULL DEFAULT '',
+                gemini_key_nonce TEXT NOT NULL DEFAULT '',
+                openai_key_encrypted TEXT NOT NULL DEFAULT '',
+                openai_key_nonce TEXT NOT NULL DEFAULT '',
+                gemini_voice TEXT NOT NULL DEFAULT '',
+                openai_voice TEXT NOT NULL DEFAULT 'marin',
+                gemini_model TEXT NOT NULL DEFAULT '',
+                openai_model TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS openrouter_logs (
@@ -1270,8 +1350,73 @@ async def init_db() -> None:
                 last_error TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL DEFAULT ''
             );
+
+            CREATE TABLE IF NOT EXISTS xray_subscriptions (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                url_encrypted TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                nodes_encrypted TEXT NOT NULL DEFAULT '',
+                supported_count INTEGER NOT NULL DEFAULT 0,
+                skipped_count INTEGER NOT NULL DEFAULT 0,
+                skipped_summary TEXT NOT NULL DEFAULT '',
+                userinfo_json TEXT NOT NULL DEFAULT '{}',
+                last_synced_at TEXT NOT NULL DEFAULT '',
+                last_error TEXT NOT NULL DEFAULT '',
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS hub_agents (
+                id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                slug TEXT NOT NULL,
+                name TEXT NOT NULL,
+                icon TEXT NOT NULL DEFAULT '🧩',
+                description TEXT NOT NULL DEFAULT '',
+                preset_id TEXT NOT NULL DEFAULT '',
+                system_prompt TEXT NOT NULL DEFAULT '',
+                doc_urls_json TEXT NOT NULL DEFAULT '[]',
+                manual_docs_md TEXT NOT NULL DEFAULT '',
+                mcp_mode TEXT NOT NULL DEFAULT 'none',
+                mcp_config_encrypted TEXT NOT NULL DEFAULT '',
+                auto_sync_hours INTEGER NOT NULL DEFAULT 0,
+                docs_chunks_count INTEGER NOT NULL DEFAULT 0,
+                last_synced_at TEXT NOT NULL DEFAULT '',
+                last_sync_error TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_hub_agents_owner
+                ON hub_agents(owner_id);
+
+            CREATE TABLE IF NOT EXISTS hub_agent_doc_chunks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_id TEXT NOT NULL,
+                source_label TEXT NOT NULL DEFAULT '',
+                section_key TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_hub_agent_doc_chunks_agent
+                ON hub_agent_doc_chunks(agent_id);
             """
         )
+
+        global _HUB_AGENT_FTS5_AVAILABLE
+        try:
+            await db.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS hub_agent_doc_fts
+                USING fts5(title, section_key, content, agent_id UNINDEXED, chunk_id UNINDEXED, tokenize='unicode61');
+                """
+            )
+            _HUB_AGENT_FTS5_AVAILABLE = True
+        except Exception:
+            _HUB_AGENT_FTS5_AVAILABLE = False
 
         # Safe idempotent migrations for existing hub.db installations
         cur = await db.execute("PRAGMA table_info(chats);")
@@ -1306,6 +1451,8 @@ async def init_db() -> None:
             await db.execute("ALTER TABLE chats ADD COLUMN archived_at TEXT NOT NULL DEFAULT '';")
         if "source_desktop_id" not in existing_cols:
             await db.execute("ALTER TABLE chats ADD COLUMN source_desktop_id TEXT NOT NULL DEFAULT '';")
+        if "active_agent_ids_json" not in existing_cols:
+            await db.execute("ALTER TABLE chats ADD COLUMN active_agent_ids_json TEXT DEFAULT NULL;")
 
         cur_m = await db.execute("PRAGMA table_info(messages);")
         msg_cols = {row[1] for row in await cur_m.fetchall()}
@@ -1316,6 +1463,11 @@ async def init_db() -> None:
         if "custom_title" not in msg_cols:
             await db.execute("ALTER TABLE messages ADD COLUMN custom_title TEXT NOT NULL DEFAULT '';")
         await _ensure_column(db, "messages", "auto_title", "TEXT NOT NULL DEFAULT ''")
+        if "has_thinking" not in msg_cols:
+            await db.execute("ALTER TABLE messages ADD COLUMN has_thinking INTEGER NOT NULL DEFAULT 0;")
+            await db.execute(
+                "UPDATE messages SET has_thinking = 1 WHERE thinking IS NOT NULL AND TRIM(thinking) != '';"
+            )
 
         await _ensure_column(
             db,
@@ -1328,6 +1480,18 @@ async def init_db() -> None:
             "user_openrouter_configs",
             "smart_titles_model",
             "TEXT NOT NULL DEFAULT 'openai/gpt-4.1-mini'",
+        )
+        await _ensure_column(
+            db,
+            "user_openrouter_configs",
+            "agent_rules",
+            "TEXT NOT NULL DEFAULT ''",
+        )
+        await _ensure_column(
+            db,
+            "user_openrouter_configs",
+            "pinned_models_json",
+            "TEXT NOT NULL DEFAULT ''",
         )
 
         await _ensure_column(
@@ -1395,6 +1559,8 @@ async def init_db() -> None:
             await db.execute("ALTER TABLE project_memories ADD COLUMN migrated_from_paths_json TEXT NOT NULL DEFAULT '[]';")
         if "disable_default_guardrails" not in pm_cols:
             await db.execute("ALTER TABLE project_memories ADD COLUMN disable_default_guardrails INTEGER NOT NULL DEFAULT 0;")
+        if "default_agent_ids_json" not in pm_cols:
+            await db.execute("ALTER TABLE project_memories ADD COLUMN default_agent_ids_json TEXT NOT NULL DEFAULT '[]';")
 
         # Release v106: Per-account & global proxy/Xray routing columns + hub_meta seed
         for column, definition in {
@@ -1546,6 +1712,11 @@ def _row_to_chat(row: aiosqlite.Row) -> dict[str, Any]:
     d["compacted_count"] = int(d.get("compacted_count") or 0)
     d["is_archived"] = bool(d.get("is_archived") or 0)
     d["archived_at"] = str(d.get("archived_at") or "")
+    raw_agents = d.get("active_agent_ids_json")
+    if raw_agents is None:
+        d["active_agent_ids"] = None
+    else:
+        d["active_agent_ids"] = _normalize_agent_id_list(raw_agents)
     if "bookmark_count" in d:
         d["bookmark_count"] = int(d.get("bookmark_count") or 0)
     return d
@@ -2403,6 +2574,7 @@ async def delete_user(user_id: str) -> bool:
         # Delete user's personal chats & OpenRouter vault/logs from DB (files in data/workspaces/<user> stay safe on disk)
         await db.execute("DELETE FROM openrouter_logs WHERE user_id = ?", (user_id,))
         await db.execute("DELETE FROM user_openrouter_configs WHERE user_id = ?", (user_id,))
+        await db.execute("DELETE FROM user_live_audio_configs WHERE user_id = ?", (user_id,))
         await db.execute("DELETE FROM user_chatgpt_accounts WHERE user_id = ?", (user_id,))
         await db.execute("DELETE FROM user_claude_accounts WHERE user_id = ?", (user_id,))
         await db.execute("DELETE FROM chats WHERE owner_id = ?", (user_id,))
@@ -3232,6 +3404,9 @@ async def get_imported_desktop_map(
         return out
 
 
+_UNSET_FIELD = object()
+
+
 async def update_chat(
     chat_id: str,
     *,
@@ -3259,6 +3434,7 @@ async def update_chat(
     compacted_up_to_msg_id: Optional[int] = None,
     compacted_count: Optional[int] = None,
     is_archived: Optional[bool] = None,
+    active_agent_ids: Any = _UNSET_FIELD,
     touch_updated_at: bool = False,
 ) -> Optional[dict[str, Any]]:
     fields: list[str] = []
@@ -3310,7 +3486,7 @@ async def update_chat(
     if last_engine is not None:
         fields.append("last_engine = ?")
         _le = str(last_engine).strip().lower()
-        params.append(_le if _le in ("", "agy", "codex", "claude") else "agy")
+        params.append(_le if _le in ("", "agy", "codex", "claude", "openrouter") else "agy")
     if claude_session_id is not None:
         fields.append("claude_session_id = ?")
         params.append(claude_session_id)
@@ -3345,6 +3521,13 @@ async def update_chat(
         params.append(0)
         fields.append("archived_at = ?")
         params.append("")
+    if active_agent_ids is not _UNSET_FIELD:
+        if active_agent_ids is None:
+            fields.append("active_agent_ids_json = NULL")
+        else:
+            norm_aids = _normalize_agent_id_list(active_agent_ids)
+            fields.append("active_agent_ids_json = ?")
+            params.append(json.dumps(norm_aids, ensure_ascii=False))
     if touch_updated_at:
         fields.append("updated_at = ?")
         params.append(utc_now_iso())
@@ -3465,7 +3648,7 @@ async def get_messages(chat_id: str, include_thinking: bool = True) -> list[dict
                     m.role,
                     m.content,
                     CASE WHEN m.status = 'streaming' THEN m.thinking ELSE '' END AS thinking,
-                    CASE WHEN TRIM(COALESCE(m.thinking, '')) != '' THEN 1 ELSE 0 END AS has_thinking,
+                    CASE WHEN m.has_thinking != 0 OR (m.status = 'streaming' AND TRIM(COALESCE(m.thinking, '')) != '') THEN 1 ELSE 0 END AS has_thinking,
                     m.tool_calls_json,
                     m.attachments_json,
                     m.model,
@@ -3502,7 +3685,7 @@ async def get_continue_turn_messages(
                 m.role,
                 m.content,
                 CASE WHEN m.status = 'streaming' THEN m.thinking ELSE '' END AS thinking,
-                CASE WHEN TRIM(COALESCE(m.thinking, '')) != '' THEN 1 ELSE 0 END AS has_thinking,
+                CASE WHEN m.has_thinking != 0 OR (m.status = 'streaming' AND TRIM(COALESCE(m.thinking, '')) != '') THEN 1 ELSE 0 END AS has_thinking,
                 m.tool_calls_json,
                 m.attachments_json,
                 m.model,
@@ -3534,7 +3717,7 @@ async def get_continue_turn_messages(
                 m.role,
                 m.content,
                 '' AS thinking,
-                CASE WHEN TRIM(COALESCE(m.thinking, '')) != '' THEN 1 ELSE 0 END AS has_thinking,
+                CASE WHEN m.has_thinking != 0 OR (m.status = 'streaming' AND TRIM(COALESCE(m.thinking, '')) != '') THEN 1 ELSE 0 END AS has_thinking,
                 m.tool_calls_json,
                 m.attachments_json,
                 m.model,
@@ -3559,21 +3742,40 @@ async def get_continue_turn_messages(
 
 async def checkpoint_streaming_message(
     message_id: int,
-    *,
-    content: str,
-    thinking: str,
+    content: Optional[str] = None,
+    thinking: Optional[str] = None,
     tool_calls: Optional[list[dict[str, Any]]] = None,
+    *,
+    tool_calls_json: Optional[str] = None,
 ) -> bool:
     """Persist intermediate streaming progress without bumping `_USAGE_LEDGER_VERSION`."""
-    tc_json = json.dumps(compact_tool_calls_payload(tool_calls or []), ensure_ascii=False)
+    fields: list[str] = []
+    params: list[Any] = []
+    if content is not None:
+        fields.append("content = ?")
+        params.append(content)
+    if thinking is not None:
+        fields.append("thinking = ?")
+        params.append(thinking)
+        fields.append("has_thinking = ?")
+        params.append(1 if str(thinking).strip() else 0)
+    if tool_calls_json is not None:
+        fields.append("tool_calls_json = ?")
+        params.append(tool_calls_json)
+    elif tool_calls is not None:
+        fields.append("tool_calls_json = ?")
+        params.append(json.dumps(compact_tool_calls_payload(tool_calls), ensure_ascii=False))
+    if not fields:
+        return False
+    params.append(int(message_id))
     async with connect_db() as db:
         cur = await db.execute(
-            """
+            f"""
             UPDATE messages
-            SET content = ?, thinking = ?, tool_calls_json = ?
+            SET {', '.join(fields)}
             WHERE id = ? AND status = 'streaming'
             """,
-            (content, thinking, tc_json, int(message_id)),
+            params,
         )
         await db.commit()
         return bool(cur.rowcount and cur.rowcount > 0)
@@ -3588,11 +3790,12 @@ async def checkpoint_chat_streaming_message(
 ) -> bool:
     """Persist interrupted snapshot of a chat's active `streaming` message during shutdown."""
     tc_json = json.dumps(compact_tool_calls_payload(tool_calls or []), ensure_ascii=False)
+    has_th = 1 if (thinking and str(thinking).strip()) else 0
     async with connect_db() as db:
         cur = await db.execute(
             """
             UPDATE messages
-            SET content = ?, thinking = ?, tool_calls_json = ?
+            SET content = ?, thinking = ?, has_thinking = ?, tool_calls_json = ?
             WHERE id = (
                 SELECT id FROM messages
                 WHERE chat_id = ? AND status = 'streaming'
@@ -3600,7 +3803,7 @@ async def checkpoint_chat_streaming_message(
                 LIMIT 1
             )
             """,
-            (content, thinking, tc_json, str(chat_id)),
+            (content, thinking, has_th, tc_json, str(chat_id)),
         )
         await db.commit()
         return bool(cur.rowcount and cur.rowcount > 0)
@@ -3667,15 +3870,16 @@ async def add_message(
     now = created_at or utc_now_iso()
     clean_custom_title = re.sub(r"\s+", " ", str(custom_title or "")).strip()[:140].rstrip()
     clean_auto_title = re.sub(r"\s+", " ", str(auto_title or "")).strip()[:140].rstrip()
+    has_thinking_val = 1 if (thinking and str(thinking).strip()) else 0
     async with connect_db() as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
             """
             INSERT INTO messages (
-                chat_id, user_id, role, content, thinking,
+                chat_id, user_id, role, content, thinking, has_thinking,
                 tool_calls_json, attachments_json,
                 model, usage_json, status, custom_title, auto_title, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 chat_id,
@@ -3683,6 +3887,7 @@ async def add_message(
                 role,
                 content,
                 thinking,
+                has_thinking_val,
                 json.dumps(compact_tool_calls_payload(tool_calls), ensure_ascii=False),
                 json.dumps(attachments or [], ensure_ascii=False),
                 model,
@@ -3732,6 +3937,7 @@ async def add_messages_bulk(
             m.get("role", "user"),
             m.get("content", ""),
             m.get("thinking", ""),
+            1 if (m.get("thinking") and str(m.get("thinking")).strip()) else 0,
             json.dumps(compact_tool_calls_payload(m.get("tool_calls")), ensure_ascii=False),
             json.dumps(m.get("attachments") or [], ensure_ascii=False),
             m.get("model", ""),
@@ -3747,10 +3953,10 @@ async def add_messages_bulk(
         await db.executemany(
             """
             INSERT INTO messages (
-                chat_id, user_id, role, content, thinking,
+                chat_id, user_id, role, content, thinking, has_thinking,
                 tool_calls_json, attachments_json,
                 model, usage_json, status, custom_title, auto_title, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             rows_to_insert,
         )
@@ -3782,6 +3988,8 @@ async def update_message(
     if thinking is not None:
         fields.append("thinking = ?")
         params.append(thinking)
+        fields.append("has_thinking = ?")
+        params.append(1 if str(thinking).strip() else 0)
     if tool_calls is not None:
         fields.append("tool_calls_json = ?")
         params.append(json.dumps(compact_tool_calls_payload(tool_calls), ensure_ascii=False))
@@ -3822,6 +4030,68 @@ async def update_message(
         return _row_to_message(row) if row else None
 
 
+async def delete_trailing_cancelled_live_turn_pair(
+    chat_id: str,
+    user_id: str,
+) -> list[int]:
+    """
+    Remove the trailing `(user, cancelled/streaming unspoken assistant)` pair when the user
+    continues speaking mid-thinking and the client merges their thought (`replace_cancelled_live_turn=True`).
+    Never deletes turns that already ran tools or spoke aloud (`interrupted_by_voice=True`).
+    """
+    clean_cid = str(chat_id or "").strip()
+    clean_uid = str(user_id or "").strip()
+    if not clean_cid or not clean_uid:
+        return []
+    async with connect_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            """
+            SELECT id, user_id, role, status, tool_calls_json, usage_json
+            FROM messages
+            WHERE chat_id = ? AND role != 'system'
+            ORDER BY id DESC
+            LIMIT 2
+            """,
+            (clean_cid,),
+        )
+        rows = await cur.fetchall()
+        if len(rows) < 2:
+            return []
+        asst_row, user_row = rows[0], rows[1]
+        if str(asst_row["role"] or "") != "assistant":
+            return []
+        if str(user_row["role"] or "") != "user":
+            return []
+        if str(user_row["user_id"] or "") != clean_uid:
+            return []
+        if str(asst_row["status"] or "") not in ("cancelled", "streaming"):
+            return []
+        try:
+            tools_list = json.loads(asst_row["tool_calls_json"] or "[]")
+        except Exception:
+            tools_list = []
+        if isinstance(tools_list, list) and len(tools_list) > 0:
+            return []
+        try:
+            usage_obj = json.loads(asst_row["usage_json"] or "{}")
+        except Exception:
+            usage_obj = {}
+        if isinstance(usage_obj, dict) and usage_obj.get("interrupted_by_voice"):
+            return []
+
+        uid_msg_id = int(user_row["id"])
+        asst_msg_id = int(asst_row["id"])
+        await db.execute(
+            "DELETE FROM messages WHERE chat_id = ? AND id IN (?, ?)",
+            (clean_cid, uid_msg_id, asst_msg_id),
+        )
+        await db.commit()
+    invalidate_chat_list_cache(clean_cid)
+    _bump_usage_ledger_version()
+    return [uid_msg_id, asst_msg_id]
+
+
 async def get_message_by_id(
     chat_id: str,
     message_id: int,
@@ -3854,7 +4124,7 @@ async def get_message_by_id(
                     m.role,
                     m.content,
                     CASE WHEN m.status = 'streaming' THEN m.thinking ELSE '' END AS thinking,
-                    CASE WHEN TRIM(COALESCE(m.thinking, '')) != '' THEN 1 ELSE 0 END AS has_thinking,
+                    CASE WHEN m.has_thinking != 0 OR (m.status = 'streaming' AND TRIM(COALESCE(m.thinking, '')) != '') THEN 1 ELSE 0 END AS has_thinking,
                     m.tool_calls_json,
                     m.attachments_json,
                     m.model,
@@ -4320,7 +4590,7 @@ async def cleanup_stale_streaming_messages() -> int:
 # Global Outbound Proxy & Per-Account Route Registry (v106)
 # ---------------------------------------------------------------------------
 
-_ALLOWED_GLOBAL_PROXY_MODES = {"system_auto", "custom", "direct"}
+_ALLOWED_GLOBAL_PROXY_MODES = {"system_auto", "custom", "subscription", "direct"}
 
 
 def _default_global_proxy_record_from_env() -> dict[str, str]:
@@ -4368,13 +4638,15 @@ async def get_global_proxy_settings(*, include_decrypted_proxy: bool = False) ->
     if mode not in _ALLOWED_GLOBAL_PROXY_MODES:
         mode = "system_auto"
     spec_enc = str(rec.get("spec_encrypted") or "").strip()
-    label = str(rec.get("label") or "").strip() if mode == "custom" else ""
-    has_custom = bool(mode == "custom" and spec_enc)
+    saved_label = str(rec.get("label") or "").strip()
+    has_custom = bool(mode in ("custom", "subscription") and spec_enc)
+    custom_label = saved_label if has_custom else ""
+    proxy_label = saved_label if mode == "custom" else ""
 
     out: dict[str, Any] = {
         "mode": mode,
-        "proxy_label": label,
-        "custom_label": label,
+        "proxy_label": proxy_label,
+        "custom_label": custom_label,
         "has_custom_proxy": has_custom,
         "has_custom_spec": has_custom,
         "updated_at": updated_at,
@@ -4396,12 +4668,14 @@ async def save_global_proxy_settings(
     proxy_spec: Optional[str] = None,
     proxy_label: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Save global proxy mode (`system_auto` | `custom` | `direct`) into `hub_meta` (`global_proxy_config`).
-    Preserves existing encrypted custom spec when `mode='custom'` and `proxy_spec` is blank;
+    """Save global proxy mode (`system_auto` | `custom` | `subscription` | `direct`) into `hub_meta` (`global_proxy_config`).
+    Preserves existing encrypted custom spec when `mode='custom'` (with blank `proxy_spec`) or `mode='subscription'`;
     wipes `spec_encrypted` and `label` when switched to `system_auto` or `direct`."""
     clean_mode = str(mode or "").strip().lower()
     if clean_mode not in _ALLOWED_GLOBAL_PROXY_MODES:
-        raise ValueError("Недопустимый режим глобального прокси (разрешены 'system_auto', 'custom', 'direct')")
+        raise ValueError(
+            "Недопустимый режим глобального прокси (разрешены 'system_auto', 'custom', 'subscription', 'direct')"
+        )
 
     now = utc_now_iso()
     async with connect_db() as db:
@@ -4419,19 +4693,20 @@ async def save_global_proxy_settings(
             except Exception:
                 existing_rec = {}
 
-        ex_mode = str(existing_rec.get("mode") or "").strip().lower()
         ex_enc = str(existing_rec.get("spec_encrypted") or "").strip()
         ex_lbl = str(existing_rec.get("label") or "").strip()
 
         if clean_mode in ("system_auto", "direct"):
             new_rec = {"mode": clean_mode, "spec_encrypted": "", "label": ""}
+        elif clean_mode == "subscription":
+            new_rec = {"mode": "subscription", "spec_encrypted": ex_enc, "label": ex_lbl}
         else:
             clean_spec = str(proxy_spec or "").strip() if proxy_spec is not None else ""
             if clean_spec:
                 enc = encrypt_scoped_proxy_spec("_global", clean_spec)
                 lbl = _safe_label_for_proxy_spec(clean_spec, proxy_label)
                 new_rec = {"mode": "custom", "spec_encrypted": enc, "label": lbl}
-            elif ex_mode == "custom" and ex_enc:
+            elif ex_enc:
                 lbl = str(proxy_label).strip()[:160] if proxy_label else ex_lbl
                 new_rec = {"mode": "custom", "spec_encrypted": ex_enc, "label": lbl}
             else:
@@ -4448,6 +4723,492 @@ async def save_global_proxy_settings(
         await db.commit()
 
     return await get_global_proxy_settings(include_decrypted_proxy=False)
+
+
+# ---------------------------------------------------------------------------
+# Xray Subscriptions & Failover Policy (v185)
+# ---------------------------------------------------------------------------
+
+_XRAY_SUB_POLICY_META_KEY = "xray_subscription_policy"
+_XRAY_SUB_MAX_PRIORITIES = 32
+
+
+def mask_subscription_url(raw_url: str) -> str:
+    """Return scheme + host (+ non-default port) + '/•••' without leaking path/query/token."""
+    raw = str(raw_url or "").strip()
+    if not raw:
+        return ""
+    try:
+        sp = urlsplit(raw)
+        scheme = (sp.scheme or "https").lower()
+        host = (sp.hostname or "").strip()
+        port = sp.port
+        if not host:
+            return f"{scheme}://•••"
+        host_disp = f"[{host}]" if ":" in host else host
+        if port and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+            host_disp = f"{host_disp}:{port}"
+        return f"{scheme}://{host_disp}/•••"
+    except Exception:
+        return "https://•••"
+
+
+def _clamp_int(val: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, n))
+
+
+def _normalize_priority_keys(raw_keys: Any) -> list[str]:
+    if not isinstance(raw_keys, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_keys:
+        k = str(item or "").strip()
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        out.append(k[:200])
+        if len(out) >= _XRAY_SUB_MAX_PRIORITIES:
+            break
+    return out
+
+
+def _parse_xray_subscription_policy(
+    rec: dict[str, Any],
+    *,
+    include_decrypted_last_good: bool = False,
+) -> dict[str, Any]:
+    lg_enc = str(rec.get("last_good_spec_encrypted") or "").strip()
+    out: dict[str, Any] = {
+        "priority_keys": _normalize_priority_keys(rec.get("priority_keys")),
+        "auto_failback": bool(rec.get("auto_failback", True)),
+        "check_interval_sec": _clamp_int(rec.get("check_interval_sec"), 60, 15, 600),
+        "sync_interval_hours": _clamp_int(rec.get("sync_interval_hours"), 6, 0, 72),
+        "all_down_retry_sec": _clamp_int(rec.get("all_down_retry_sec"), 180, 30, 1800),
+        "last_good_node_key": str(rec.get("last_good_node_key") or "").strip(),
+        "last_good_label": str(rec.get("last_good_label") or "").strip(),
+        "last_good_updated_at": str(rec.get("last_good_updated_at") or "").strip(),
+        "has_last_good_spec": bool(lg_enc),
+    }
+    if include_decrypted_last_good:
+        out["last_good_spec"] = decrypt_scoped_proxy_spec("_xray_last_good", lg_enc) if lg_enc else ""
+    return out
+
+
+async def get_xray_subscription_policy(*, include_decrypted_last_good: bool = False) -> dict[str, Any]:
+    """Read Xray subscription failover policy from `hub_meta`.
+    NEVER exposes `last_good_spec_encrypted` or raw `last_good_spec` unless `include_decrypted_last_good=True`."""
+    raw_val = ""
+    async with connect_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT value FROM hub_meta WHERE key = ? LIMIT 1",
+            (_XRAY_SUB_POLICY_META_KEY,),
+        )
+        row = await cur.fetchone()
+        if row:
+            raw_val = str(row["value"] or "")
+    rec: dict[str, Any] = {}
+    if raw_val:
+        try:
+            parsed = json.loads(raw_val)
+            if isinstance(parsed, dict):
+                rec = parsed
+        except Exception:
+            rec = {}
+    return _parse_xray_subscription_policy(rec, include_decrypted_last_good=include_decrypted_last_good)
+
+
+async def save_xray_subscription_policy(
+    *,
+    priority_keys: Optional[list[str]] = None,
+    auto_failback: Optional[bool] = None,
+    check_interval_sec: Optional[int] = None,
+    sync_interval_hours: Optional[int] = None,
+    all_down_retry_sec: Optional[int] = None,
+    last_good_node_key: Optional[str] = None,
+    last_good_label: Optional[str] = None,
+    last_good_raw_spec: Optional[str] = None,
+    clear_last_good: bool = False,
+) -> dict[str, Any]:
+    """Update Xray subscription failover policy in `hub_meta` preserving unspecified fields."""
+    now = utc_now_iso()
+    async with connect_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT value FROM hub_meta WHERE key = ? LIMIT 1",
+            (_XRAY_SUB_POLICY_META_KEY,),
+        )
+        row = await cur.fetchone()
+        rec: dict[str, Any] = {}
+        if row and row["value"]:
+            try:
+                parsed = json.loads(str(row["value"]))
+                if isinstance(parsed, dict):
+                    rec = parsed
+            except Exception:
+                rec = {}
+
+        if priority_keys is not None:
+            rec["priority_keys"] = _normalize_priority_keys(priority_keys)
+        else:
+            rec["priority_keys"] = _normalize_priority_keys(rec.get("priority_keys"))
+
+        if auto_failback is not None:
+            rec["auto_failback"] = bool(auto_failback)
+        else:
+            rec["auto_failback"] = bool(rec.get("auto_failback", True))
+
+        if check_interval_sec is not None:
+            rec["check_interval_sec"] = _clamp_int(check_interval_sec, 60, 15, 600)
+        else:
+            rec["check_interval_sec"] = _clamp_int(rec.get("check_interval_sec"), 60, 15, 600)
+
+        if sync_interval_hours is not None:
+            rec["sync_interval_hours"] = _clamp_int(sync_interval_hours, 6, 0, 72)
+        else:
+            rec["sync_interval_hours"] = _clamp_int(rec.get("sync_interval_hours"), 6, 0, 72)
+
+        if all_down_retry_sec is not None:
+            rec["all_down_retry_sec"] = _clamp_int(all_down_retry_sec, 180, 30, 1800)
+        else:
+            rec["all_down_retry_sec"] = _clamp_int(rec.get("all_down_retry_sec"), 180, 30, 1800)
+
+        if clear_last_good:
+            rec["last_good_node_key"] = ""
+            rec["last_good_label"] = ""
+            rec["last_good_spec_encrypted"] = ""
+            rec["last_good_updated_at"] = ""
+        else:
+            if last_good_node_key is not None:
+                rec["last_good_node_key"] = str(last_good_node_key or "").strip()[:200]
+            if last_good_label is not None:
+                rec["last_good_label"] = str(last_good_label or "").strip()[:200]
+            if last_good_raw_spec is not None:
+                clean_lg = str(last_good_raw_spec or "").strip()
+                rec["last_good_spec_encrypted"] = (
+                    encrypt_scoped_proxy_spec("_xray_last_good", clean_lg) if clean_lg else ""
+                )
+                rec["last_good_updated_at"] = now if clean_lg else ""
+
+        await db.execute(
+            """
+            INSERT INTO hub_meta (key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            """,
+            (_XRAY_SUB_POLICY_META_KEY, json.dumps(rec, ensure_ascii=False), now),
+        )
+        await db.commit()
+
+    return _parse_xray_subscription_policy(rec, include_decrypted_last_good=False)
+
+
+async def update_xray_last_good_node(*, node_key: str, label: str, raw_spec: str) -> dict[str, Any]:
+    """Persist last known working node into encrypted `hub_meta` cache for outage cold start."""
+    return await save_xray_subscription_policy(
+        last_good_node_key=node_key,
+        last_good_label=label,
+        last_good_raw_spec=raw_spec,
+    )
+
+
+def _sanitize_public_sub_node(node: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "node_key": str(node.get("node_key") or ""),
+        "sub_id": str(node.get("sub_id") or ""),
+        "remark": str(node.get("remark") or ""),
+        "safe_label": str(node.get("safe_label") or ""),
+        "protocol": str(node.get("protocol") or ""),
+        "transport": str(node.get("transport") or ""),
+        "security": str(node.get("security") or ""),
+        "config_hash": str(node.get("config_hash") or ""),
+    }
+
+
+def _row_to_xray_subscription(
+    row: aiosqlite.Row,
+    *,
+    include_decrypted_url: bool = False,
+    include_decrypted_nodes: bool = False,
+    include_public_nodes: bool = False,
+) -> dict[str, Any]:
+    sub_id = str(row["id"] or "").strip()
+    url_enc = str(row["url_encrypted"] or "").strip()
+    dec_url = decrypt_scoped_proxy_spec("_xray_sub_url", url_enc) if url_enc else ""
+    url_masked = mask_subscription_url(dec_url)
+
+    try:
+        userinfo = json.loads(str(row["userinfo_json"] or "{}"))
+        if not isinstance(userinfo, dict):
+            userinfo = {}
+    except Exception:
+        userinfo = {}
+
+    out: dict[str, Any] = {
+        "id": sub_id,
+        "title": str(row["title"] or "").strip(),
+        "url_masked": url_masked,
+        "enabled": bool(int(row["enabled"] if row["enabled"] is not None else 1)),
+        "supported_count": int(row["supported_count"] or 0),
+        "skipped_count": int(row["skipped_count"] or 0),
+        "skipped_summary": str(row["skipped_summary"] or "").strip(),
+        "userinfo": userinfo,
+        "last_synced_at": str(row["last_synced_at"] or "").strip(),
+        "last_error": str(row["last_error"] or "").strip(),
+        "sort_order": int(row["sort_order"] or 0),
+        "created_at": str(row["created_at"] or "").strip(),
+        "updated_at": str(row["updated_at"] or "").strip(),
+    }
+    if include_decrypted_url:
+        out["url"] = dec_url
+
+    if include_decrypted_nodes or include_public_nodes:
+        nodes_enc = str(row["nodes_encrypted"] or "").strip()
+        parsed_nodes: list[dict[str, Any]] = []
+        if nodes_enc:
+            dec_nodes = decrypt_scoped_proxy_spec(f"_xray_sub_nodes:{sub_id}", nodes_enc)
+            if dec_nodes:
+                try:
+                    raw_list = json.loads(dec_nodes)
+                    if isinstance(raw_list, list):
+                        parsed_nodes = [n for n in raw_list if isinstance(n, dict)]
+                except Exception:
+                    parsed_nodes = []
+        if include_decrypted_nodes:
+            out["nodes"] = parsed_nodes
+        else:
+            out["nodes"] = [_sanitize_public_sub_node(n) for n in parsed_nodes]
+
+    return out
+
+
+async def list_xray_subscriptions(
+    *,
+    enabled_only: bool = False,
+    include_decrypted_url: bool = False,
+    include_decrypted_nodes: bool = False,
+    include_public_nodes: bool = False,
+) -> list[dict[str, Any]]:
+    async with connect_db() as db:
+        db.row_factory = aiosqlite.Row
+        sql = "SELECT * FROM xray_subscriptions"
+        if enabled_only:
+            sql += " WHERE enabled = 1"
+        sql += " ORDER BY sort_order ASC, created_at ASC"
+        cur = await db.execute(sql)
+        rows = await cur.fetchall()
+    return [
+        _row_to_xray_subscription(
+            r,
+            include_decrypted_url=include_decrypted_url,
+            include_decrypted_nodes=include_decrypted_nodes,
+            include_public_nodes=include_public_nodes,
+        )
+        for r in rows
+    ]
+
+
+async def get_xray_subscription(
+    sub_id: str,
+    *,
+    include_decrypted_url: bool = False,
+    include_decrypted_nodes: bool = False,
+    include_public_nodes: bool = False,
+) -> Optional[dict[str, Any]]:
+    clean_id = str(sub_id or "").strip()
+    if not clean_id:
+        return None
+    async with connect_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM xray_subscriptions WHERE id = ? LIMIT 1", (clean_id,))
+        row = await cur.fetchone()
+    if not row:
+        return None
+    return _row_to_xray_subscription(
+        row,
+        include_decrypted_url=include_decrypted_url,
+        include_decrypted_nodes=include_decrypted_nodes,
+        include_public_nodes=include_public_nodes,
+    )
+
+
+async def create_xray_subscription(
+    *,
+    title: str,
+    raw_url: str,
+    enabled: bool = True,
+    nodes: Optional[list[dict[str, Any]]] = None,
+    supported_count: int = 0,
+    skipped_count: int = 0,
+    skipped_summary: str = "",
+    userinfo: Optional[dict[str, Any]] = None,
+    last_synced_at: str = "",
+    last_error: str = "",
+    sub_id: Optional[str] = None,
+) -> dict[str, Any]:
+    clean_url = str(raw_url or "").strip()
+    if not clean_url:
+        raise ValueError("Укажите URL подписки Xray")
+    sid = str(sub_id or "").strip() or f"sub_{secrets.token_hex(5)}"
+    now = utc_now_iso()
+    url_enc = encrypt_scoped_proxy_spec("_xray_sub_url", clean_url)
+    nodes_list = nodes if isinstance(nodes, list) else []
+    nodes_enc = (
+        encrypt_scoped_proxy_spec(f"_xray_sub_nodes:{sid}", json.dumps(nodes_list, ensure_ascii=False))
+        if nodes_list
+        else ""
+    )
+    ui_json = json.dumps(userinfo if isinstance(userinfo, dict) else {}, ensure_ascii=False)
+    clean_title = str(title or "").strip()[:160]
+
+    async with connect_db() as db:
+        cur = await db.execute("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM xray_subscriptions")
+        next_order = int((await cur.fetchone())[0] or 0)
+        await db.execute(
+            """
+            INSERT INTO xray_subscriptions (
+                id, title, url_encrypted, enabled, nodes_encrypted,
+                supported_count, skipped_count, skipped_summary, userinfo_json,
+                last_synced_at, last_error, sort_order, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                sid,
+                clean_title,
+                url_enc,
+                1 if enabled else 0,
+                nodes_enc,
+                max(0, int(supported_count)),
+                max(0, int(skipped_count)),
+                str(skipped_summary or "").strip()[:240],
+                ui_json,
+                str(last_synced_at or "").strip(),
+                str(last_error or "").strip()[:400],
+                next_order,
+                now,
+                now,
+            ),
+        )
+        await db.commit()
+
+    res = await get_xray_subscription(sid, include_public_nodes=True)
+    assert res is not None
+    return res
+
+
+async def update_xray_subscription(
+    sub_id: str,
+    *,
+    title: Optional[str] = None,
+    raw_url: Optional[str] = None,
+    enabled: Optional[bool] = None,
+    nodes: Optional[list[dict[str, Any]]] = None,
+    supported_count: Optional[int] = None,
+    skipped_count: Optional[int] = None,
+    skipped_summary: Optional[str] = None,
+    userinfo: Optional[dict[str, Any]] = None,
+    last_synced_at: Optional[str] = None,
+    last_error: Optional[str] = None,
+    sort_order: Optional[int] = None,
+) -> Optional[dict[str, Any]]:
+    clean_id = str(sub_id or "").strip()
+    if not clean_id:
+        return None
+    now = utc_now_iso()
+    sets: list[str] = []
+    params: list[Any] = []
+
+    if title is not None:
+        sets.append("title = ?")
+        params.append(str(title).strip()[:160])
+    if raw_url is not None:
+        clean_u = str(raw_url).strip()
+        if not clean_u:
+            raise ValueError("URL подписки не может быть пустым")
+        sets.append("url_encrypted = ?")
+        params.append(encrypt_scoped_proxy_spec("_xray_sub_url", clean_u))
+    if enabled is not None:
+        sets.append("enabled = ?")
+        params.append(1 if enabled else 0)
+    if nodes is not None:
+        nodes_enc = (
+            encrypt_scoped_proxy_spec(f"_xray_sub_nodes:{clean_id}", json.dumps(nodes, ensure_ascii=False))
+            if nodes
+            else ""
+        )
+        sets.append("nodes_encrypted = ?")
+        params.append(nodes_enc)
+    if supported_count is not None:
+        sets.append("supported_count = ?")
+        params.append(max(0, int(supported_count)))
+    if skipped_count is not None:
+        sets.append("skipped_count = ?")
+        params.append(max(0, int(skipped_count)))
+    if skipped_summary is not None:
+        sets.append("skipped_summary = ?")
+        params.append(str(skipped_summary).strip()[:240])
+    if userinfo is not None:
+        sets.append("userinfo_json = ?")
+        params.append(json.dumps(userinfo if isinstance(userinfo, dict) else {}, ensure_ascii=False))
+    if last_synced_at is not None:
+        sets.append("last_synced_at = ?")
+        params.append(str(last_synced_at).strip())
+    if last_error is not None:
+        sets.append("last_error = ?")
+        params.append(str(last_error).strip()[:400])
+    if sort_order is not None:
+        sets.append("sort_order = ?")
+        params.append(int(sort_order))
+
+    if not sets:
+        return await get_xray_subscription(clean_id, include_public_nodes=True)
+
+    sets.append("updated_at = ?")
+    params.append(now)
+    params.append(clean_id)
+
+    async with connect_db() as db:
+        cur = await db.execute(
+            f"UPDATE xray_subscriptions SET {', '.join(sets)} WHERE id = ?",
+            tuple(params),
+        )
+        await db.commit()
+        if int(cur.rowcount or 0) == 0:
+            return None
+
+    return await get_xray_subscription(clean_id, include_public_nodes=True)
+
+
+async def delete_xray_subscription(sub_id: str) -> bool:
+    clean_id = str(sub_id or "").strip()
+    if not clean_id:
+        return False
+    async with connect_db() as db:
+        cur = await db.execute("DELETE FROM xray_subscriptions WHERE id = ?", (clean_id,))
+        await db.commit()
+        deleted = int(cur.rowcount or 0) > 0
+    if not deleted:
+        return False
+
+    # Clean priority_keys and last_good_node_key referencing the deleted subscription
+    policy = await get_xray_subscription_policy(include_decrypted_last_good=False)
+    prefix = f"{clean_id}::"
+    old_prios = list(policy.get("priority_keys") or [])
+    new_prios = [k for k in old_prios if not str(k).startswith(prefix)]
+    lg_key = str(policy.get("last_good_node_key") or "")
+    need_clear_lg = lg_key.startswith(prefix)
+    if new_prios != old_prios or need_clear_lg:
+        await save_xray_subscription_policy(
+            priority_keys=new_prios,
+            clear_last_good=need_clear_lg,
+        )
+    return True
 
 
 async def list_all_custom_proxy_routes_for_router() -> dict[str, Any]:
@@ -4547,10 +5308,19 @@ async def list_all_custom_proxy_routes_for_router() -> dict[str, Any]:
                 }
             )
 
+    subscription_policy = await get_xray_subscription_policy(include_decrypted_last_good=True)
+    subscriptions = await list_xray_subscriptions(
+        enabled_only=True,
+        include_decrypted_url=False,
+        include_decrypted_nodes=True,
+    )
+
     return {
         "global": global_cfg,
         "active_agy_profile_id": active_agy_profile_id,
         "accounts": accounts,
+        "subscription_policy": subscription_policy,
+        "subscriptions": subscriptions,
     }
 
 
@@ -5345,6 +6115,7 @@ def _row_to_project_memory(
             "extra_dirs": [],
             "migrated_from_paths": [],
             "disable_default_guardrails": False,
+            "default_agent_ids": [],
             "has_passport": False,
             "updated_at": "",
         }
@@ -5358,6 +6129,7 @@ def _row_to_project_memory(
         d.get("migrated_from_paths_json", "[]"), max_items=32
     )
     disable_default_guardrails = bool(int(d.get("disable_default_guardrails") or 0))
+    default_agent_ids = _normalize_agent_id_list(d.get("default_agent_ids_json", "[]"))
     has_passport = bool(overview.strip() or rules.strip() or file_map.strip())
     return {
         "scope_key": str(d.get("scope_key") or scope_key),
@@ -5371,6 +6143,7 @@ def _row_to_project_memory(
         "extra_dirs": extra_dirs,
         "migrated_from_paths": migrated_from_paths,
         "disable_default_guardrails": disable_default_guardrails,
+        "default_agent_ids": default_agent_ids,
         "has_passport": has_passport,
         "updated_at": str(d.get("updated_at") or ""),
     }
@@ -5410,28 +6183,43 @@ async def get_project_memories_summary_map(
         db.row_factory = aiosqlite.Row
         cur = await db.execute(
             f"""
-            SELECT *
+            SELECT
+                scope_key,
+                CASE
+                    WHEN TRIM(COALESCE(passport_overview, '')) != ''
+                      OR TRIM(COALESCE(passport_rules, '')) != ''
+                      OR TRIM(COALESCE(passport_file_map, '')) != ''
+                    THEN 1 ELSE 0
+                END AS has_passport,
+                CASE
+                    WHEN json_valid(COALESCE(NULLIF(TRIM(changelog_json), ''), '[]'))
+                     AND json_type(COALESCE(NULLIF(TRIM(changelog_json), ''), '[]')) = 'array'
+                    THEN MIN(json_array_length(COALESCE(NULLIF(TRIM(changelog_json), ''), '[]')), ?)
+                    ELSE 0
+                END AS changelog_count,
+                extra_dirs_json,
+                migrated_from_paths_json,
+                default_agent_ids_json,
+                updated_at
             FROM project_memories
             WHERE scope_key IN ({placeholders})
             """,
-            clean_keys,
+            [MAX_PROJECT_CHANGELOG_ITEMS, *clean_keys],
         )
         rows = await cur.fetchall()
     for r in rows:
         rd = dict(r)
         sk = str(rd.get("scope_key") or "")
-        ov = str(rd.get("passport_overview") or "").strip()
-        ru = str(rd.get("passport_rules") or "").strip()
-        fm = str(rd.get("passport_file_map") or "").strip()
-        cl = _normalize_changelog_list(rd.get("changelog_json"))
         ed = _normalize_project_path_list(rd.get("extra_dirs_json"), max_items=16)
         mp = _normalize_project_path_list(rd.get("migrated_from_paths_json"), max_items=32)
+        da = _normalize_agent_id_list(rd.get("default_agent_ids_json", "[]"))
         out[sk] = {
-            "has_passport": bool(ov or ru or fm),
-            "changelog_count": len(cl),
+            "has_passport": bool(int(rd.get("has_passport") or 0)),
+            "changelog_count": max(0, int(rd.get("changelog_count") or 0)),
             "extra_dirs": ed,
             "extra_dirs_count": len(ed),
             "migrated_from_paths": mp,
+            "default_agent_ids": da,
             "updated_at": str(rd.get("updated_at") or ""),
         }
     return out
@@ -5516,6 +6304,7 @@ async def save_project_memory(
     extra_dirs: Optional[list[str]] = None,
     migrated_from_paths: Optional[list[str]] = None,
     disable_default_guardrails: Optional[bool] = None,
+    default_agent_ids: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     now = utc_now_iso()
     clean_owner = (owner_id or "admin").strip() or "admin"
@@ -5569,6 +6358,11 @@ async def save_project_memory(
             if disable_default_guardrails is not None
             else int(bool(existing.get("disable_default_guardrails")))
         )
+        new_default_agent_ids = (
+            _normalize_agent_id_list(default_agent_ids)
+            if default_agent_ids is not None
+            else list(existing.get("default_agent_ids") or [])
+        )
 
         await db.execute(
             """
@@ -5576,8 +6370,8 @@ async def save_project_memory(
                 scope_key, owner_id, project_name,
                 passport_overview, passport_rules, passport_file_map,
                 changelog_json, extra_dirs_json, migrated_from_paths_json,
-                disable_default_guardrails, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                disable_default_guardrails, default_agent_ids_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(scope_key) DO UPDATE SET
                 owner_id = excluded.owner_id,
                 project_name = excluded.project_name,
@@ -5588,6 +6382,7 @@ async def save_project_memory(
                 extra_dirs_json = excluded.extra_dirs_json,
                 migrated_from_paths_json = excluded.migrated_from_paths_json,
                 disable_default_guardrails = excluded.disable_default_guardrails,
+                default_agent_ids_json = excluded.default_agent_ids_json,
                 updated_at = excluded.updated_at
             """,
             (
@@ -5601,6 +6396,7 @@ async def save_project_memory(
                 json.dumps(new_extra_dirs, ensure_ascii=False),
                 json.dumps(new_migrated_paths, ensure_ascii=False),
                 new_disable_guardrails,
+                json.dumps(new_default_agent_ids, ensure_ascii=False),
                 now,
             ),
         )
@@ -5621,6 +6417,9 @@ async def save_project_memory(
         )
     _sync_project_context_mirror(saved_mem, owner_username=owner_uname)
     return saved_mem
+
+
+upsert_project_memory = save_project_memory
 
 
 def get_project_migrated_paths_sync(project_name: str) -> list[str]:
@@ -5713,8 +6512,8 @@ async def append_project_changelog_entry(
                 scope_key, owner_id, project_name,
                 passport_overview, passport_rules, passport_file_map,
                 changelog_json, extra_dirs_json, migrated_from_paths_json,
-                disable_default_guardrails, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                disable_default_guardrails, default_agent_ids_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(scope_key) DO UPDATE SET
                 changelog_json = excluded.changelog_json,
                 updated_at = excluded.updated_at
@@ -5730,6 +6529,7 @@ async def append_project_changelog_entry(
                 json.dumps(existing["extra_dirs"], ensure_ascii=False),
                 json.dumps(existing["migrated_from_paths"], ensure_ascii=False),
                 int(bool(existing.get("disable_default_guardrails"))),
+                json.dumps(existing.get("default_agent_ids") or [], ensure_ascii=False),
                 now,
             ),
         )
@@ -6720,6 +7520,71 @@ async def build_referenced_chat_digest(
 
 OPENROUTER_MAX_LOGS_PER_USER = 500
 DEFAULT_OPENROUTER_SMART_TITLES_MODEL = "openai/gpt-4.1-mini"
+MAX_OPENROUTER_PINNED_MODELS = 24
+DEFAULT_OPENROUTER_PINNED_MODELS: tuple[str, ...] = (
+    "deepseek/deepseek-r1",
+    "deepseek/deepseek-chat-v3-0324",
+    "qwen/qwen3-coder",
+    "x-ai/grok-4",
+)
+_OPENROUTER_MODEL_SLUG_RE = re.compile(
+    r"^[a-zA-Z0-9][a-zA-Z0-9_.\-]{0,63}/[a-zA-Z0-9][a-zA-Z0-9_.\-]{0,127}(?::[a-zA-Z0-9_.\-]{1,32})?$"
+)
+
+
+def normalize_openrouter_pinned_models(raw_models: Any) -> list[str]:
+    """Validate, clean (`openrouter:` / `@effort` stripped), deduplicate and cap pinned OpenRouter slugs (<= 24)."""
+    if raw_models is None:
+        return []
+    seq: Any = raw_models
+    if isinstance(seq, str):
+        stripped = seq.strip()
+        if not stripped:
+            return []
+        try:
+            parsed = json.loads(stripped)
+            seq = parsed if isinstance(parsed, list) else []
+        except Exception:
+            return []
+    if not isinstance(seq, (list, tuple, set)):
+        return []
+
+    out: list[str] = []
+    seen_low: set[str] = set()
+    for item in seq:
+        s = str(item or "").strip()
+        if not s:
+            continue
+        if s.lower().startswith("openrouter:"):
+            s = s[len("openrouter:") :].strip()
+        if "@" in s:
+            s = s.split("@", 1)[0].strip()
+        if not s or s.lower().endswith(":batch"):
+            continue
+        if not _OPENROUTER_MODEL_SLUG_RE.match(s):
+            continue
+        key = s.lower()
+        if key in seen_low:
+            continue
+        seen_low.add(key)
+        out.append(s)
+        if len(out) >= MAX_OPENROUTER_PINNED_MODELS:
+            break
+    return out
+
+
+def _parse_pinned_models_column(raw_json: Any) -> tuple[list[str], bool]:
+    """Decode `pinned_models_json`: `''` -> default starter pack (`pinned_customized=False`); `'[]'` -> explicit empty (`True`)."""
+    raw = str(raw_json or "").strip()
+    if not raw:
+        return list(DEFAULT_OPENROUTER_PINNED_MODELS), False
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, list):
+            return list(DEFAULT_OPENROUTER_PINNED_MODELS), False
+    except Exception:
+        return list(DEFAULT_OPENROUTER_PINNED_MODELS), False
+    return normalize_openrouter_pinned_models(parsed), True
 
 
 def _require_openrouter_user_id(user_id: str) -> str:
@@ -6785,6 +7650,9 @@ def _default_openrouter_config_dict(user_id: str) -> dict[str, Any]:
         "is_enabled": True,
         "default_model": "",
         "custom_rules": "",
+        "agent_rules": "",
+        "pinned_models": list(DEFAULT_OPENROUTER_PINNED_MODELS),
+        "pinned_customized": False,
         "max_price_per_m": 0.0,
         "daily_spend_limit_usd": 0.0,
         "smart_titles_enabled": False,
@@ -6818,6 +7686,7 @@ def _row_to_public_openrouter_config(row: Optional[aiosqlite.Row], user_id: str)
         parsed_cached = {}
     has_key = bool(str(d.get("api_key_encrypted") or "").strip() and str(d.get("key_nonce") or "").strip())
     raw_st_model = str(d.get("smart_titles_model") or DEFAULT_OPENROUTER_SMART_TITLES_MODEL).strip()
+    pinned_models, pinned_customized = _parse_pinned_models_column(d.get("pinned_models_json"))
     return {
         "user_id": str(d.get("user_id") or user_id),
         "has_key": has_key,
@@ -6825,6 +7694,9 @@ def _row_to_public_openrouter_config(row: Optional[aiosqlite.Row], user_id: str)
         "is_enabled": bool(int(d.get("is_enabled", 1) or 0)),
         "default_model": str(d.get("default_model") or "").strip(),
         "custom_rules": normalize_legacy_openrouter_rules(str(d.get("custom_rules") or "")),
+        "agent_rules": str(d.get("agent_rules") or ""),
+        "pinned_models": pinned_models,
+        "pinned_customized": pinned_customized,
         "max_price_per_m": max(0.0, float(d.get("max_price_per_m") or 0.0)),
         "daily_spend_limit_usd": max(0.0, float(d.get("daily_spend_limit_usd") or 0.0)),
         "smart_titles_enabled": bool(int(d.get("smart_titles_enabled", 0) or 0)),
@@ -6917,6 +7789,8 @@ async def upsert_user_openrouter_config(
     is_enabled: Optional[bool] = None,
     default_model: Optional[str] = None,
     custom_rules: Optional[str] = None,
+    agent_rules: Optional[str] = None,
+    pinned_models: Optional[list[str]] = None,
     max_price_per_m: Optional[float] = None,
     daily_spend_limit_usd: Optional[float] = None,
     smart_titles_enabled: Optional[bool] = None,
@@ -6933,24 +7807,27 @@ async def upsert_user_openrouter_config(
             (clean_uid,),
         )
         existing = await cur.fetchone()
+        ex_dict = dict(existing) if existing else {}
 
-        enc_key = str(existing["api_key_encrypted"] or "") if existing else ""
-        key_mask = str(existing["key_mask"] or "") if existing else ""
-        key_nonce = str(existing["key_nonce"] or "") if existing else ""
-        next_enabled = int(existing["is_enabled"]) if existing else 1
-        next_model = str(existing["default_model"] or "") if existing else ""
-        next_rules = normalize_legacy_openrouter_rules(str(existing["custom_rules"] or "")) if existing else ""
-        next_max_price = float(existing["max_price_per_m"] or 0.0) if existing else 0.0
-        next_daily_limit = float(existing["daily_spend_limit_usd"] or 0.0) if existing else 0.0
-        next_smart_titles_enabled = int(existing["smart_titles_enabled"] or 0) if existing else 0
+        enc_key = str(ex_dict.get("api_key_encrypted") or "")
+        key_mask = str(ex_dict.get("key_mask") or "")
+        key_nonce = str(ex_dict.get("key_nonce") or "")
+        next_enabled = int(ex_dict["is_enabled"]) if existing else 1
+        next_model = str(ex_dict.get("default_model") or "")
+        next_rules = normalize_legacy_openrouter_rules(str(ex_dict.get("custom_rules") or ""))
+        next_agent_rules = str(ex_dict.get("agent_rules") or "")
+        next_pinned_json = str(ex_dict.get("pinned_models_json") or "")
+        next_max_price = float(ex_dict.get("max_price_per_m") or 0.0)
+        next_daily_limit = float(ex_dict.get("daily_spend_limit_usd") or 0.0)
+        next_smart_titles_enabled = int(ex_dict.get("smart_titles_enabled") or 0)
         next_smart_titles_model = (
-            str(existing["smart_titles_model"] or DEFAULT_OPENROUTER_SMART_TITLES_MODEL).strip()
+            str(ex_dict.get("smart_titles_model") or DEFAULT_OPENROUTER_SMART_TITLES_MODEL).strip()
             or DEFAULT_OPENROUTER_SMART_TITLES_MODEL
             if existing
             else DEFAULT_OPENROUTER_SMART_TITLES_MODEL
         )
-        next_cached_json = str(existing["cached_status_json"] or "{}") if existing else "{}"
-        next_cached_at = str(existing["cached_at"] or "") if existing else ""
+        next_cached_json = str(ex_dict.get("cached_status_json") or "{}") if existing else "{}"
+        next_cached_at = str(ex_dict.get("cached_at") or "")
 
         if new_api_key is not None:
             clean_key = new_api_key.strip()
@@ -6978,6 +7855,23 @@ async def upsert_user_openrouter_config(
                     )
                 )
             next_rules = clean_rules
+
+        if agent_rules is not None:
+            clean_agent_rules = (
+                str(agent_rules).replace("\r\n", "\n").replace("\r", "\n").strip()
+            )
+            agent_byte_len = len(clean_agent_rules.encode("utf-8"))
+            if agent_byte_len > MAX_OPENROUTER_RULES_BYTES:
+                raise ValueError(
+                    f"Правила прямого агента OpenRouter превышают лимит 12 КБ ({agent_byte_len:,} из {MAX_OPENROUTER_RULES_BYTES:,} байт)".replace(
+                        ",", " "
+                    )
+                )
+            next_agent_rules = clean_agent_rules
+
+        if pinned_models is not None:
+            clean_pinned = normalize_openrouter_pinned_models(pinned_models)
+            next_pinned_json = json.dumps(clean_pinned, ensure_ascii=False)
 
         if max_price_per_m is not None:
             val_price = float(max_price_per_m)
@@ -7007,10 +7901,11 @@ async def upsert_user_openrouter_config(
             """
             INSERT INTO user_openrouter_configs (
                 user_id, api_key_encrypted, key_mask, key_nonce, is_enabled,
-                default_model, custom_rules, max_price_per_m, daily_spend_limit_usd,
+                default_model, custom_rules, agent_rules, pinned_models_json,
+                max_price_per_m, daily_spend_limit_usd,
                 smart_titles_enabled, smart_titles_model,
                 cached_status_json, cached_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 api_key_encrypted = excluded.api_key_encrypted,
                 key_mask = excluded.key_mask,
@@ -7018,6 +7913,8 @@ async def upsert_user_openrouter_config(
                 is_enabled = excluded.is_enabled,
                 default_model = excluded.default_model,
                 custom_rules = excluded.custom_rules,
+                agent_rules = excluded.agent_rules,
+                pinned_models_json = excluded.pinned_models_json,
                 max_price_per_m = excluded.max_price_per_m,
                 daily_spend_limit_usd = excluded.daily_spend_limit_usd,
                 smart_titles_enabled = excluded.smart_titles_enabled,
@@ -7034,6 +7931,8 @@ async def upsert_user_openrouter_config(
                 next_enabled,
                 next_model,
                 next_rules,
+                next_agent_rules,
+                next_pinned_json,
                 next_max_price,
                 next_daily_limit,
                 next_smart_titles_enabled,
@@ -7110,6 +8009,233 @@ async def delete_user_openrouter_key(user_id: str) -> dict[str, Any]:
         )
         row2 = await cur2.fetchone()
         return _row_to_public_openrouter_config(row2, clean_uid)
+
+
+# ---------------------------------------------------------------------------
+# Unified ChatGPT Voice (OpenAI Realtime & OpenRouter Audio) Per-User Vault
+# ---------------------------------------------------------------------------
+
+OPENAI_CHATGPT_VOICES: tuple[str, ...] = (
+    "marin",
+    "cedar",
+    "ash",
+    "coral",
+    "sage",
+    "verse",
+    "shimmer",
+    "alloy",
+)
+OPENAI_REALTIME_VOICES: tuple[str, ...] = OPENAI_CHATGPT_VOICES
+DEFAULT_OPENAI_CHATGPT_VOICE: str = "marin"
+DEFAULT_OPENAI_REALTIME_VOICE: str = DEFAULT_OPENAI_CHATGPT_VOICE
+
+
+def _resolve_live_audio_user_ref(user_or_id: Any) -> tuple[str, bool]:
+    if isinstance(user_or_id, dict):
+        uid = _require_openrouter_user_id(str(user_or_id.get("id") or ""))
+        is_admin = str(user_or_id.get("role") or "").strip().lower() == "admin"
+        return uid, is_admin
+    uid = _require_openrouter_user_id(str(user_or_id or ""))
+    return uid, uid == "admin"
+
+
+def mask_native_audio_api_key(raw_api_key: str, provider: str = "openai") -> str:
+    """Format OpenAI Voice API key mask as `sk-••••xxxx`."""
+    clean = (raw_api_key or "").strip()
+    if not clean:
+        return ""
+    tail = clean[-4:] if len(clean) >= 4 else clean
+    if clean.startswith("sk-") and len(clean) >= 8:
+        return f"sk-••••{tail}"
+    if provider == "openai" and len(clean) >= 8:
+        return f"{clean[:3]}••••{tail}"
+    if len(clean) >= 8:
+        return f"{clean[:4]}••••{tail}"
+    return f"••••{tail}"
+
+
+def _normalize_native_voice(raw_voice: Optional[str], allowed: tuple[str, ...], default_val: str) -> str:
+    clean = str(raw_voice or "").strip()
+    if not clean:
+        return default_val
+    by_low = {v.lower(): v for v in allowed}
+    if clean.lower() in by_low:
+        return by_low[clean.lower()]
+    return default_val
+
+
+def _build_live_audio_config_dicts(
+    row: Optional[aiosqlite.Row],
+    *,
+    user_id: str,
+    is_admin: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    d = dict(row) if row else {}
+    enc_o = str(d.get("openai_key_encrypted") or "").strip()
+    nonce_o = str(d.get("openai_key_nonce") or "").strip()
+
+    personal_o = decrypt_openrouter_api_key(user_id, enc_o) if (enc_o and nonce_o) else ""
+
+    # Server .env key is strictly admin-only fallback and never exposed to non-admin users.
+    server_o = str(config.OPENAI_API_KEY or "").strip() if is_admin else ""
+    eff_o = personal_o or server_o
+
+    o_voice = _normalize_native_voice(
+        d.get("openai_voice"), OPENAI_CHATGPT_VOICES, DEFAULT_OPENAI_CHATGPT_VOICE
+    )
+    o_model = str(d.get("openai_model") or "").strip()
+
+    public_cfg: dict[str, Any] = {
+        "user_id": user_id,
+        "is_enabled": bool(int(d.get("is_enabled", 1) if row else 1)),
+        "has_openai_key": bool(eff_o),
+        "has_personal_openai_key": bool(personal_o),
+        "using_server_openai_env": bool(not personal_o and server_o),
+        "openai_key_mask": mask_native_audio_api_key(eff_o, "openai") if eff_o else "",
+        "openai_voice": o_voice,
+        "openai_model": o_model,
+        "effective_openai_model": o_model or str(config.HUB_OPENAI_REALTIME_MODEL),
+        "updated_at": str(d.get("updated_at") or ""),
+    }
+    secret_cfg = {
+        **public_cfg,
+        "openai_api_key": eff_o,
+    }
+    return public_cfg, secret_cfg
+
+
+async def get_user_live_audio_public_config(user: Any) -> dict[str, Any]:
+    """Return user-scoped public ChatGPT Voice config (masked OpenAI key only, admin-only .env fallback)."""
+    clean_uid, is_admin = _resolve_live_audio_user_ref(user)
+    async with connect_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM user_live_audio_configs WHERE user_id = ? LIMIT 1",
+            (clean_uid,),
+        )
+        row = await cur.fetchone()
+    pub, _ = _build_live_audio_config_dicts(row, user_id=clean_uid, is_admin=is_admin)
+    return pub
+
+
+async def get_user_live_audio_secret_bundle(user: Any) -> Optional[dict[str, Any]]:
+    """In-memory-only bundle for ChatGPT Voice bridge. Raw keys never leave RAM."""
+    clean_uid, is_admin = _resolve_live_audio_user_ref(user)
+    async with connect_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur_u = await db.execute(
+            "SELECT id, role, is_active FROM users WHERE id = ? LIMIT 1",
+            (clean_uid,),
+        )
+        u_row = await cur_u.fetchone()
+        if u_row is not None:
+            if not bool(int(u_row["is_active"] or 0)):
+                return None
+            is_admin = str(u_row["role"] or "").strip().lower() == "admin"
+        cur = await db.execute(
+            "SELECT * FROM user_live_audio_configs WHERE user_id = ? LIMIT 1",
+            (clean_uid,),
+        )
+        row = await cur.fetchone()
+    _, sec = _build_live_audio_config_dicts(row, user_id=clean_uid, is_admin=is_admin)
+    return sec
+
+
+async def upsert_user_live_audio_config(
+    user: Any,
+    *,
+    is_enabled: Optional[bool] = None,
+    openai_api_key: Optional[str] = None,
+    clear_openai_key: bool = False,
+    openai_voice: Optional[str] = None,
+    openai_model: Optional[str] = None,
+) -> dict[str, Any]:
+    """Create or update user's encrypted OpenAI Voice key and voice/model preferences."""
+    clean_uid, is_admin = _resolve_live_audio_user_ref(user)
+    async with connect_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM user_live_audio_configs WHERE user_id = ? LIMIT 1",
+            (clean_uid,),
+        )
+        existing = await cur.fetchone()
+
+        next_enabled = int(existing["is_enabled"]) if existing else 1
+        o_enc = str(existing["openai_key_encrypted"] or "") if existing else ""
+        o_nonce = str(existing["openai_key_nonce"] or "") if existing else ""
+        next_o_voice = (
+            _normalize_native_voice(
+                existing["openai_voice"], OPENAI_CHATGPT_VOICES, DEFAULT_OPENAI_CHATGPT_VOICE
+            )
+            if existing
+            else DEFAULT_OPENAI_CHATGPT_VOICE
+        )
+        next_o_model = str(existing["openai_model"] or "").strip() if existing else ""
+
+        if is_enabled is not None:
+            next_enabled = 1 if bool(is_enabled) else 0
+
+        if clear_openai_key:
+            o_enc = ""
+            o_nonce = ""
+        elif openai_api_key is not None:
+            clean_o = str(openai_api_key).strip()
+            if clean_o:
+                o_enc = encrypt_openrouter_api_key(clean_uid, clean_o)
+                o_nonce = secrets.token_hex(16)
+
+        if openai_voice is not None:
+            cand_ov = str(openai_voice).strip()
+            by_low_o = {v.lower(): v for v in OPENAI_CHATGPT_VOICES}
+            if cand_ov and cand_ov.lower() not in by_low_o:
+                raise ValueError(f"Неподдерживаемый голос ChatGPT Voice: {cand_ov}")
+            if cand_ov:
+                next_o_voice = by_low_o[cand_ov.lower()]
+
+        if openai_model is not None:
+            next_o_model = str(openai_model).strip()[:160]
+
+        now = utc_now_iso()
+        await db.execute(
+            """
+            INSERT INTO user_live_audio_configs (
+                user_id, is_enabled,
+                gemini_key_encrypted, gemini_key_nonce,
+                openai_key_encrypted, openai_key_nonce,
+                gemini_voice, openai_voice,
+                gemini_model, openai_model,
+                updated_at
+            ) VALUES (?, ?, '', '', ?, ?, '', ?, '', ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                is_enabled = excluded.is_enabled,
+                gemini_key_encrypted = '',
+                gemini_key_nonce = '',
+                openai_key_encrypted = excluded.openai_key_encrypted,
+                openai_key_nonce = excluded.openai_key_nonce,
+                gemini_voice = '',
+                openai_voice = excluded.openai_voice,
+                gemini_model = '',
+                openai_model = excluded.openai_model,
+                updated_at = excluded.updated_at
+            """,
+            (
+                clean_uid,
+                next_enabled,
+                o_enc,
+                o_nonce,
+                next_o_voice,
+                next_o_model,
+                now,
+            ),
+        )
+        await db.commit()
+        cur2 = await db.execute(
+            "SELECT * FROM user_live_audio_configs WHERE user_id = ? LIMIT 1",
+            (clean_uid,),
+        )
+        row2 = await cur2.fetchone()
+    pub, _ = _build_live_audio_config_dicts(row2, user_id=clean_uid, is_admin=is_admin)
+    return pub
 
 
 def _row_to_openrouter_log(row: aiosqlite.Row) -> dict[str, Any]:
@@ -7560,6 +8686,8 @@ async def get_openrouter_sidebar_summary(user_id: str) -> dict[str, Any]:
         "is_enabled": bool(cfg.get("is_enabled")),
         "key_mask": str(cfg.get("key_mask") or ""),
         "default_model": str(cfg.get("default_model") or ""),
+        "pinned_models": list(cfg.get("pinned_models") or []),
+        "pinned_customized": bool(cfg.get("pinned_customized")),
         "label": str(cached.get("label") or ""),
         "is_free_tier": cached.get("is_free_tier"),
         "cached_at": cached_at,
@@ -10208,3 +11336,1132 @@ async def clear_stale_advisor_errors(
             )
         await db.commit()
         return max(0, int(cur.rowcount or 0))
+
+
+# ---------------------------------------------------------------------------
+# Context Agents (`hub_agents`, `hub_agent_doc_chunks`, `hub_agent_doc_fts`) — v186
+# ---------------------------------------------------------------------------
+
+_HUB_AGENT_FTS5_AVAILABLE: bool = True
+
+MAX_AGENT_SYSTEM_PROMPT_CHARS = 12_000
+MAX_AGENT_MANUAL_DOCS_CHARS = 500_000
+MAX_AGENT_DOC_URLS = 20
+MAX_AGENT_AUTO_SYNC_HOURS = 720
+MAX_AGENT_IDS_PER_SCOPE = 32
+_ALLOWED_AGENT_MCP_MODES = ("none", "http", "stdio")
+_AGENT_SLUG_RE = re.compile(r"[^a-z0-9_-]+")
+_FTS_TOKEN_RE = re.compile(r"[0-9A-Za-zА-Яа-яЁё_]+")
+
+
+def _normalize_agent_id_list(raw: Any, *, max_items: int = MAX_AGENT_IDS_PER_SCOPE) -> list[str]:
+    items: list[Any]
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return []
+        try:
+            parsed = json.loads(s)
+            items = parsed if isinstance(parsed, list) else []
+        except Exception:
+            items = []
+    elif isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    else:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for x in items:
+        cid = str(x or "").strip()
+        if not cid or len(cid) > 64 or cid in seen:
+            continue
+        seen.add(cid)
+        out.append(cid)
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def _normalize_agent_slug(raw_slug: str, fallback_name: str = "") -> str:
+    base = str(raw_slug or fallback_name or "agent").strip().lower()
+    base = _AGENT_SLUG_RE.sub("-", base).strip("-_")
+    if not base:
+        base = f"agent-{secrets.token_hex(3)}"
+    return base[:64]
+
+
+def _normalize_agent_doc_urls(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return []
+        if s.startswith("["):
+            try:
+                parsed = json.loads(s)
+                raw_items = parsed if isinstance(parsed, list) else []
+            except Exception:
+                raw_items = [ln.strip() for ln in s.splitlines() if ln.strip()]
+        else:
+            raw_items = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    elif isinstance(raw, (list, tuple)):
+        raw_items = list(raw)
+    else:
+        return []
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        u = str(item or "").strip()
+        if not u or len(u) > 2048:
+            continue
+        parts = urlsplit(u)
+        if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+            continue
+        if u in seen:
+            continue
+        seen.add(u)
+        out.append(u)
+        if len(out) >= MAX_AGENT_DOC_URLS:
+            break
+    return out
+
+
+def _normalize_agent_mcp_mode(raw: Any) -> str:
+    m = str(raw or "none").strip().lower()
+    if m not in _ALLOWED_AGENT_MCP_MODES:
+        raise ValueError(f"Недопустимый режим MCP агента '{raw}' (разрешены: none, http, stdio)")
+    return m
+
+
+def _agent_mcp_scope_id(owner_id: str) -> str:
+    clean_owner = str(owner_id or "admin").strip() or "admin"
+    return f"_agent_mcp:{clean_owner}"
+
+
+def _decrypt_agent_mcp_config(owner_id: str, encrypted: str) -> dict[str, Any]:
+    raw_enc = str(encrypted or "").strip()
+    if not raw_enc:
+        return {}
+    raw_json = decrypt_scoped_proxy_spec(_agent_mcp_scope_id(owner_id), raw_enc)
+    if not raw_json:
+        return {}
+    try:
+        parsed = json.loads(raw_json)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _encrypt_agent_mcp_config(owner_id: str, cfg: dict[str, Any]) -> str:
+    if not cfg:
+        return ""
+    payload = json.dumps(cfg, ensure_ascii=False)
+    return encrypt_scoped_proxy_spec(_agent_mcp_scope_id(owner_id), payload)
+
+
+def _is_masked_secret_placeholder(val: Any) -> bool:
+    s = str(val or "").strip()
+    if not s:
+        return True
+    if set(s) <= {"•", "*", "●"}:
+        return True
+    if "•••" in s or "***" in s:
+        return True
+    return False
+
+
+def _sanitize_agent_mcp_config(
+    mcp_mode: str,
+    raw_cfg: Optional[dict[str, Any]],
+    *,
+    existing_cfg: Optional[dict[str, Any]] = None,
+    keep_existing_secrets: bool = True,
+) -> dict[str, Any]:
+    if mcp_mode == "none":
+        return {}
+    cfg = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
+    old = dict(existing_cfg) if isinstance(existing_cfg, dict) else {}
+
+    if mcp_mode == "http":
+        url = str(cfg.get("url") if "url" in cfg else old.get("url") or "").strip()
+        if not url:
+            return {}
+        parts = urlsplit(url)
+        if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+            raise ValueError("URL внешнего HTTP MCP-сервера должен начинаться с http:// или https://")
+        old_headers = old.get("headers") if isinstance(old.get("headers"), dict) else {}
+        if cfg.get("clear_headers"):
+            new_headers: dict[str, str] = {}
+        elif "headers" not in cfg:
+            new_headers = {str(k).strip(): str(v) for k, v in old_headers.items() if str(k).strip()} if keep_existing_secrets else {}
+        else:
+            raw_h = cfg.get("headers")
+            new_headers = {}
+            if isinstance(raw_h, dict):
+                for k, v in raw_h.items():
+                    ck = str(k or "").strip()[:120]
+                    if not ck or "\r" in ck or "\n" in ck:
+                        continue
+                    cv = str(v or "").strip()
+                    if keep_existing_secrets and _is_masked_secret_placeholder(cv) and ck in old_headers:
+                        new_headers[ck] = str(old_headers[ck])
+                    elif cv:
+                        new_headers[ck] = cv[:4096]
+        return {"url": url[:2048], "headers": new_headers}
+
+    if mcp_mode == "stdio":
+        cmd = str(cfg.get("command") if "command" in cfg else old.get("command") or "").strip()
+        if not cmd:
+            return {}
+        raw_args = cfg.get("args") if "args" in cfg else old.get("args", [])
+        if isinstance(raw_args, str):
+            args_list = [x for x in raw_args.splitlines() if x.strip()]
+        elif isinstance(raw_args, (list, tuple)):
+            args_list = [str(x) for x in raw_args if str(x).strip()][:40]
+        else:
+            args_list = []
+        old_env = old.get("env") if isinstance(old.get("env"), dict) else {}
+        if cfg.get("clear_env"):
+            new_env: dict[str, str] = {}
+        elif "env" not in cfg:
+            new_env = {str(k).strip(): str(v) for k, v in old_env.items() if str(k).strip()} if keep_existing_secrets else {}
+        else:
+            raw_e = cfg.get("env")
+            new_env = {}
+            if isinstance(raw_e, dict):
+                for k, v in raw_e.items():
+                    ck = str(k or "").strip()[:120]
+                    if not ck or "\r" in ck or "\n" in ck:
+                        continue
+                    cv = str(v or "").strip()
+                    if keep_existing_secrets and _is_masked_secret_placeholder(cv) and ck in old_env:
+                        new_env[ck] = str(old_env[ck])
+                    elif cv:
+                        new_env[ck] = cv[:4096]
+        return {"command": cmd[:512], "args": args_list, "env": new_env}
+
+    return {}
+
+
+def _mask_agent_mcp_summary(mcp_mode: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    mode = mcp_mode if mcp_mode in _ALLOWED_AGENT_MCP_MODES else "none"
+    if mode == "none" or not cfg:
+        return {
+            "mode": mode,
+            "configured": False,
+            "summary": "",
+            "url_display": "",
+            "header_keys": [],
+            "has_headers": False,
+            "command": "",
+            "args_count": 0,
+            "env_keys": [],
+            "has_env": False,
+        }
+    if mode == "http":
+        raw_url = str(cfg.get("url") or "").strip()
+        parts = urlsplit(raw_url)
+        host_part = parts.hostname or parts.netloc
+        port_part = f":{parts.port}" if parts.port else ""
+        path_part = parts.path or ""
+        query_mask = "?•••" if parts.query else ""
+        url_disp = f"{parts.scheme}://{host_part}{port_part}{path_part}{query_mask}" if raw_url else ""
+        headers = cfg.get("headers") if isinstance(cfg.get("headers"), dict) else {}
+        hkeys = sorted(str(k) for k in headers.keys() if str(k).strip())
+        summary = url_disp
+        if hkeys:
+            summary += f" (+{len(hkeys)} заголовок)" if len(hkeys) == 1 else f" (+{len(hkeys)} заголовков)"
+        return {
+            "mode": "http",
+            "configured": bool(raw_url),
+            "summary": summary,
+            "url_display": url_disp,
+            "header_keys": hkeys,
+            "has_headers": bool(hkeys),
+            "command": "",
+            "args_count": 0,
+            "env_keys": [],
+            "has_env": False,
+        }
+    # stdio
+    cmd = str(cfg.get("command") or "").strip()
+    args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
+    env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+    ekeys = sorted(str(k) for k in env.keys() if str(k).strip())
+    summary = f"stdio: {cmd}" + (f" ({len(args)} args)" if args else "")
+    if ekeys:
+        summary += f" · {len(ekeys)} env"
+    return {
+        "mode": "stdio",
+        "configured": bool(cmd),
+        "summary": summary,
+        "url_display": "",
+        "header_keys": [],
+        "has_headers": False,
+        "command": cmd,
+        "args": [str(a) for a in args],
+        "args_count": len(args),
+        "env_keys": ekeys,
+        "has_env": bool(ekeys),
+    }
+
+
+def _row_to_hub_agent(
+    row: aiosqlite.Row,
+    *,
+    include_secret_config: bool = False,
+) -> dict[str, Any]:
+    d = dict(row)
+    owner_id = str(d.get("owner_id") or "admin").strip() or "admin"
+    mcp_mode = str(d.get("mcp_mode") or "none").strip().lower()
+    if mcp_mode not in _ALLOWED_AGENT_MCP_MODES:
+        mcp_mode = "none"
+    decrypted_cfg = _decrypt_agent_mcp_config(owner_id, str(d.get("mcp_config_encrypted") or ""))
+    mcp_summary = _mask_agent_mcp_summary(mcp_mode, decrypted_cfg)
+    doc_urls = _normalize_agent_doc_urls(d.get("doc_urls_json", "[]"))
+    out: dict[str, Any] = {
+        "id": str(d.get("id") or ""),
+        "owner_id": owner_id,
+        "slug": str(d.get("slug") or ""),
+        "name": str(d.get("name") or ""),
+        "icon": str(d.get("icon") or "🧩"),
+        "description": str(d.get("description") or ""),
+        "preset_id": str(d.get("preset_id") or ""),
+        "system_prompt": str(d.get("system_prompt") or "")[:MAX_AGENT_SYSTEM_PROMPT_CHARS],
+        "doc_urls": doc_urls,
+        "manual_docs_md": str(d.get("manual_docs_md") or "")[:MAX_AGENT_MANUAL_DOCS_CHARS],
+        "mcp_mode": mcp_mode,
+        "mcp_summary": mcp_summary,
+        "has_external_mcp": bool(mcp_mode != "none" and mcp_summary.get("configured")),
+        "auto_sync_hours": max(0, min(MAX_AGENT_AUTO_SYNC_HOURS, int(d.get("auto_sync_hours") or 0))),
+        "docs_chunks_count": max(0, int(d.get("docs_chunks_count") or 0)),
+        "last_synced_at": str(d.get("last_synced_at") or ""),
+        "last_sync_error": str(d.get("last_sync_error") or ""),
+        "created_at": str(d.get("created_at") or ""),
+        "updated_at": str(d.get("updated_at") or ""),
+    }
+    if include_secret_config:
+        out["mcp_config"] = decrypted_cfg
+    return out
+
+
+async def list_hub_agents(
+    owner_id: str,
+    *,
+    include_secret_config: bool = False,
+) -> list[dict[str, Any]]:
+    clean_owner = str(owner_id or "").strip()
+    if not clean_owner:
+        return []
+    async with connect_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            """
+            SELECT * FROM hub_agents
+            WHERE owner_id = ?
+            ORDER BY created_at ASC, name COLLATE NOCASE ASC
+            """,
+            (clean_owner,),
+        )
+        rows = await cur.fetchall()
+    return [_row_to_hub_agent(r, include_secret_config=include_secret_config) for r in rows]
+
+
+async def list_all_hub_agents_for_autosync() -> list[dict[str, Any]]:
+    async with connect_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            """
+            SELECT * FROM hub_agents
+            WHERE auto_sync_hours > 0 AND doc_urls_json != '' AND doc_urls_json != '[]'
+            ORDER BY updated_at ASC
+            """
+        )
+        rows = await cur.fetchall()
+    return [_row_to_hub_agent(r, include_secret_config=False) for r in rows]
+
+
+async def get_hub_agent(
+    agent_id: str,
+    *,
+    owner_id: Optional[str] = None,
+    include_secret_config: bool = False,
+) -> Optional[dict[str, Any]]:
+    clean_id = str(agent_id or "").strip()
+    if not clean_id:
+        return None
+    async with connect_db() as db:
+        db.row_factory = aiosqlite.Row
+        if owner_id is not None:
+            cur = await db.execute(
+                "SELECT * FROM hub_agents WHERE id = ? AND owner_id = ? LIMIT 1",
+                (clean_id, str(owner_id).strip()),
+            )
+        else:
+            cur = await db.execute(
+                "SELECT * FROM hub_agents WHERE id = ? LIMIT 1",
+                (clean_id,),
+            )
+        row = await cur.fetchone()
+    return _row_to_hub_agent(row, include_secret_config=include_secret_config) if row else None
+
+
+async def get_hub_agents_by_ids(
+    agent_ids: list[str],
+    *,
+    owner_id: Optional[str] = None,
+    include_secret_config: bool = False,
+) -> list[dict[str, Any]]:
+    norm_ids = _normalize_agent_id_list(agent_ids)
+    if not norm_ids:
+        return []
+    placeholders = ", ".join("?" for _ in norm_ids)
+    params: list[Any] = list(norm_ids)
+    where_clause = f"id IN ({placeholders})"
+    if owner_id is not None:
+        where_clause += " AND owner_id = ?"
+        params.append(str(owner_id).strip())
+    async with connect_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(f"SELECT * FROM hub_agents WHERE {where_clause}", params)
+        rows = await cur.fetchall()
+    by_id = {
+        str(r["id"]): _row_to_hub_agent(r, include_secret_config=include_secret_config)
+        for r in rows
+    }
+    return [by_id[aid] for aid in norm_ids if aid in by_id]
+
+
+async def create_hub_agent(
+    owner_id: str,
+    *,
+    name: str,
+    slug: str = "",
+    icon: str = "🧩",
+    description: str = "",
+    preset_id: str = "",
+    system_prompt: str = "",
+    doc_urls: Optional[list[str]] = None,
+    manual_docs_md: str = "",
+    mcp_mode: str = "none",
+    mcp_config: Optional[dict[str, Any]] = None,
+    auto_sync_hours: int = 0,
+) -> dict[str, Any]:
+    clean_owner = str(owner_id or "").strip()
+    if not clean_owner:
+        raise ValueError("owner_id обязателен для создания агента")
+    clean_name = str(name or "").strip()[:120]
+    if not clean_name:
+        raise ValueError("Укажите название контекстного агента")
+    norm_mode = _normalize_agent_mcp_mode(mcp_mode)
+    clean_cfg = _sanitize_agent_mcp_config(norm_mode, mcp_config, keep_existing_secrets=False)
+    enc_cfg = _encrypt_agent_mcp_config(clean_owner, clean_cfg) if clean_cfg else ""
+    norm_urls = _normalize_agent_doc_urls(doc_urls or [])
+    clean_slug = _normalize_agent_slug(slug, fallback_name=clean_name)
+    clean_icon = (str(icon or "🧩").strip()[:12]) or "🧩"
+    clean_desc = str(description or "").strip()[:600]
+    clean_preset = str(preset_id or "").strip()[:64]
+    clean_prompt = str(system_prompt or "")[:MAX_AGENT_SYSTEM_PROMPT_CHARS]
+    clean_manual = str(manual_docs_md or "")[:MAX_AGENT_MANUAL_DOCS_CHARS]
+    clean_sync_h = max(0, min(MAX_AGENT_AUTO_SYNC_HOURS, int(auto_sync_hours or 0)))
+
+    aid = f"ag_{secrets.token_hex(5)}"
+    now = utc_now_iso()
+    async with connect_db() as db:
+        db.row_factory = aiosqlite.Row
+        await db.execute(
+            """
+            INSERT INTO hub_agents (
+                id, owner_id, slug, name, icon, description, preset_id,
+                system_prompt, doc_urls_json, manual_docs_md,
+                mcp_mode, mcp_config_encrypted, auto_sync_hours,
+                docs_chunks_count, last_synced_at, last_sync_error,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', ?, ?)
+            """,
+            (
+                aid,
+                clean_owner,
+                clean_slug,
+                clean_name,
+                clean_icon,
+                clean_desc,
+                clean_preset,
+                clean_prompt,
+                json.dumps(norm_urls, ensure_ascii=False),
+                clean_manual,
+                norm_mode,
+                enc_cfg,
+                clean_sync_h,
+                now,
+                now,
+            ),
+        )
+        await db.commit()
+        cur = await db.execute("SELECT * FROM hub_agents WHERE id = ? LIMIT 1", (aid,))
+        row = await cur.fetchone()
+    return _row_to_hub_agent(row)
+
+
+async def update_hub_agent(
+    agent_id: str,
+    *,
+    owner_id: str,
+    name: Optional[str] = None,
+    slug: Optional[str] = None,
+    icon: Optional[str] = None,
+    description: Optional[str] = None,
+    preset_id: Optional[str] = None,
+    system_prompt: Optional[str] = None,
+    doc_urls: Any = _UNSET_FIELD,
+    manual_docs_md: Optional[str] = None,
+    mcp_mode: Optional[str] = None,
+    mcp_config: Any = _UNSET_FIELD,
+    keep_existing_mcp_secrets: bool = True,
+    auto_sync_hours: Optional[int] = None,
+    docs_chunks_count: Optional[int] = None,
+    last_synced_at: Optional[str] = None,
+    last_sync_error: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    clean_id = str(agent_id or "").strip()
+    clean_owner = str(owner_id or "").strip()
+    if not clean_id or not clean_owner:
+        return None
+    async with connect_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM hub_agents WHERE id = ? AND owner_id = ? LIMIT 1",
+            (clean_id, clean_owner),
+        )
+        existing_row = await cur.fetchone()
+        if not existing_row:
+            return None
+        ex = dict(existing_row)
+        old_mode = str(ex.get("mcp_mode") or "none").strip().lower()
+        old_enc = str(ex.get("mcp_config_encrypted") or "")
+        old_dec = _decrypt_agent_mcp_config(clean_owner, old_enc)
+
+        new_name = str(name).strip()[:120] if name is not None else str(ex.get("name") or "")
+        if not new_name:
+            raise ValueError("Название агента не может быть пустым")
+        new_slug = (
+            _normalize_agent_slug(slug, fallback_name=new_name)
+            if slug is not None
+            else str(ex.get("slug") or "")
+        )
+        new_icon = ((str(icon).strip()[:12]) or "🧩") if icon is not None else str(ex.get("icon") or "🧩")
+        new_desc = str(description).strip()[:600] if description is not None else str(ex.get("description") or "")
+        new_preset = str(preset_id).strip()[:64] if preset_id is not None else str(ex.get("preset_id") or "")
+        new_prompt = (
+            str(system_prompt)[:MAX_AGENT_SYSTEM_PROMPT_CHARS]
+            if system_prompt is not None
+            else str(ex.get("system_prompt") or "")
+        )
+        new_urls_json = (
+            json.dumps(_normalize_agent_doc_urls(doc_urls), ensure_ascii=False)
+            if doc_urls is not _UNSET_FIELD
+            else str(ex.get("doc_urls_json") or "[]")
+        )
+        new_manual = (
+            str(manual_docs_md)[:MAX_AGENT_MANUAL_DOCS_CHARS]
+            if manual_docs_md is not None
+            else str(ex.get("manual_docs_md") or "")
+        )
+        new_mode = _normalize_agent_mcp_mode(mcp_mode) if mcp_mode is not None else old_mode
+
+        if new_mode == "none":
+            new_enc = ""
+        elif mcp_config is _UNSET_FIELD or mcp_config is None:
+            new_enc = old_enc if new_mode == old_mode else ""
+        else:
+            existing_for_merge = old_dec if new_mode == old_mode else {}
+            clean_cfg = _sanitize_agent_mcp_config(
+                new_mode,
+                mcp_config,
+                existing_cfg=existing_for_merge,
+                keep_existing_secrets=keep_existing_mcp_secrets,
+            )
+            new_enc = _encrypt_agent_mcp_config(clean_owner, clean_cfg) if clean_cfg else ""
+
+        new_sync_h = (
+            max(0, min(MAX_AGENT_AUTO_SYNC_HOURS, int(auto_sync_hours)))
+            if auto_sync_hours is not None
+            else max(0, min(MAX_AGENT_AUTO_SYNC_HOURS, int(ex.get("auto_sync_hours") or 0)))
+        )
+        new_chunks_cnt = (
+            max(0, int(docs_chunks_count))
+            if docs_chunks_count is not None
+            else max(0, int(ex.get("docs_chunks_count") or 0))
+        )
+        new_last_synced = (
+            str(last_synced_at)[:64]
+            if last_synced_at is not None
+            else str(ex.get("last_synced_at") or "")
+        )
+        new_last_err = (
+            str(last_sync_error)[:800]
+            if last_sync_error is not None
+            else str(ex.get("last_sync_error") or "")
+        )
+        now = utc_now_iso()
+        await db.execute(
+            """
+            UPDATE hub_agents SET
+                slug = ?, name = ?, icon = ?, description = ?, preset_id = ?,
+                system_prompt = ?, doc_urls_json = ?, manual_docs_md = ?,
+                mcp_mode = ?, mcp_config_encrypted = ?, auto_sync_hours = ?,
+                docs_chunks_count = ?, last_synced_at = ?, last_sync_error = ?,
+                updated_at = ?
+            WHERE id = ? AND owner_id = ?
+            """,
+            (
+                new_slug,
+                new_name,
+                new_icon,
+                new_desc,
+                new_preset,
+                new_prompt,
+                new_urls_json,
+                new_manual,
+                new_mode,
+                new_enc,
+                new_sync_h,
+                new_chunks_cnt,
+                new_last_synced,
+                new_last_err,
+                now,
+                clean_id,
+                clean_owner,
+            ),
+        )
+        await db.commit()
+        cur2 = await db.execute(
+            "SELECT * FROM hub_agents WHERE id = ? AND owner_id = ? LIMIT 1",
+            (clean_id, clean_owner),
+        )
+        saved = await cur2.fetchone()
+    return _row_to_hub_agent(saved) if saved else None
+
+
+async def delete_hub_agent(agent_id: str, *, owner_id: str) -> bool:
+    clean_id = str(agent_id or "").strip()
+    clean_owner = str(owner_id or "").strip()
+    if not clean_id or not clean_owner:
+        return False
+    async with connect_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "DELETE FROM hub_agents WHERE id = ? AND owner_id = ?",
+            (clean_id, clean_owner),
+        )
+        if (cur.rowcount or 0) <= 0:
+            return False
+        await db.execute("DELETE FROM hub_agent_doc_chunks WHERE agent_id = ?", (clean_id,))
+        if _HUB_AGENT_FTS5_AVAILABLE:
+            try:
+                await db.execute("DELETE FROM hub_agent_doc_fts WHERE agent_id = ?", (clean_id,))
+            except Exception:
+                pass
+        # Clean deleted agent ID from owner's chats & project memories
+        cur_chats = await db.execute(
+            "SELECT id, active_agent_ids_json FROM chats WHERE owner_id = ? AND active_agent_ids_json IS NOT NULL",
+            (clean_owner,),
+        )
+        for crow in await cur_chats.fetchall():
+            cur_list = _normalize_agent_id_list(crow["active_agent_ids_json"])
+            if clean_id in cur_list:
+                updated_list = [x for x in cur_list if x != clean_id]
+                await db.execute(
+                    "UPDATE chats SET active_agent_ids_json = ? WHERE id = ?",
+                    (json.dumps(updated_list, ensure_ascii=False), str(crow["id"])),
+                )
+        cur_pms = await db.execute(
+            "SELECT scope_key, default_agent_ids_json FROM project_memories WHERE default_agent_ids_json != '' AND default_agent_ids_json != '[]'"
+        )
+        for prow in await cur_pms.fetchall():
+            cur_list = _normalize_agent_id_list(prow["default_agent_ids_json"])
+            if clean_id in cur_list:
+                updated_list = [x for x in cur_list if x != clean_id]
+                await db.execute(
+                    "UPDATE project_memories SET default_agent_ids_json = ? WHERE scope_key = ?",
+                    (json.dumps(updated_list, ensure_ascii=False), str(prow["scope_key"])),
+                )
+        await db.commit()
+    invalidate_chat_list_cache()
+    return True
+
+
+async def replace_hub_agent_doc_chunks(
+    agent_id: str,
+    chunks: list[dict[str, Any]],
+    *,
+    preserve_remote_chunks: bool = False,
+    last_synced_at: Optional[str] = None,
+    last_sync_error: Optional[str] = None,
+) -> int:
+    """Atomically replace indexed chunks & FTS5 rows for `agent_id`.
+
+    When `preserve_remote_chunks=True`, only `source_label == 'manual'` chunks are replaced
+    while previously fetched URL chunks are kept intact (protection against network/502 wipe).
+    """
+    clean_id = str(agent_id or "").strip()
+    if not clean_id:
+        return 0
+    async with connect_db() as db:
+        db.row_factory = aiosqlite.Row
+        if preserve_remote_chunks:
+            cur_keep = await db.execute(
+                "SELECT source_label, section_key, title, content FROM hub_agent_doc_chunks WHERE agent_id = ? AND source_label != 'manual' ORDER BY id ASC",
+                (clean_id,),
+            )
+            kept_remote = [dict(r) for r in await cur_keep.fetchall()]
+            manual_only = [c for c in (chunks or []) if str(c.get("source_label") or "manual") == "manual"]
+            final_chunks = manual_only + kept_remote
+        else:
+            final_chunks = list(chunks or [])
+
+        await db.execute("DELETE FROM hub_agent_doc_chunks WHERE agent_id = ?", (clean_id,))
+        if _HUB_AGENT_FTS5_AVAILABLE:
+            try:
+                await db.execute("DELETE FROM hub_agent_doc_fts WHERE agent_id = ?", (clean_id,))
+            except Exception:
+                pass
+
+        inserted = 0
+        for ch in final_chunks:
+            content = str(ch.get("content") or "").strip()
+            if not content:
+                continue
+            src_label = str(ch.get("source_label") or "manual").strip()[:160]
+            sec_key = str(ch.get("section_key") or "").strip()[:240]
+            title = str(ch.get("title") or sec_key or "Раздел").strip()[:260]
+            cur_ins = await db.execute(
+                """
+                INSERT INTO hub_agent_doc_chunks (agent_id, source_label, section_key, title, content)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (clean_id, src_label, sec_key, title, content),
+            )
+            chunk_id = int(cur_ins.lastrowid or 0)
+            inserted += 1
+            if _HUB_AGENT_FTS5_AVAILABLE and chunk_id > 0:
+                try:
+                    await db.execute(
+                        """
+                        INSERT INTO hub_agent_doc_fts (title, section_key, content, agent_id, chunk_id)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (title, sec_key, content, clean_id, chunk_id),
+                    )
+                except Exception:
+                    pass
+
+        upd_fields = ["docs_chunks_count = ?", "updated_at = ?"]
+        upd_params: list[Any] = [inserted, utc_now_iso()]
+        if last_synced_at is not None:
+            upd_fields.append("last_synced_at = ?")
+            upd_params.append(str(last_synced_at)[:64])
+        if last_sync_error is not None:
+            upd_fields.append("last_sync_error = ?")
+            upd_params.append(str(last_sync_error)[:800])
+        upd_params.append(clean_id)
+        await db.execute(
+            f"UPDATE hub_agents SET {', '.join(upd_fields)} WHERE id = ?",
+            upd_params,
+        )
+        await db.commit()
+    return inserted
+
+
+def _make_search_snippet(content: str, tokens: list[str], *, max_chars: int = 560) -> str:
+    text = str(content or "").strip()
+    if len(text) <= max_chars:
+        return text
+    low = text.lower()
+    best_pos = -1
+    for tok in tokens:
+        if len(tok) < 2:
+            continue
+        pos = low.find(tok.lower())
+        if pos != -1 and (best_pos == -1 or pos < best_pos):
+            best_pos = pos
+    if best_pos <= 0:
+        return text[:max_chars].rstrip() + "…"
+    start = max(0, best_pos - 120)
+    end = min(len(text), start + max_chars)
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(text) else ""
+    return f"{prefix}{text[start:end].strip()}{suffix}"
+
+
+def _build_fts5_match_queries(query: str) -> tuple[list[str], list[str]]:
+    raw_tokens = _FTS_TOKEN_RE.findall(str(query or ""))
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for t in raw_tokens:
+        tl = t.lower()
+        if len(tl) < 2 or tl in seen:
+            continue
+        seen.add(tl)
+        tokens.append(t)
+        if len(tokens) >= 12:
+            break
+    if not tokens:
+        clean = str(query or "").strip()
+        if clean:
+            tokens = [clean[:40]]
+        else:
+            return ([], [])
+    escaped = ['"' + t.replace('"', '""') + '"*' for t in tokens]
+    queries: list[str] = []
+    if len(escaped) > 1:
+        queries.append(" AND ".join(escaped))
+        queries.append(" OR ".join(escaped))
+    else:
+        queries.append(escaped[0])
+    return (tokens, queries)
+
+
+async def search_hub_agent_doc_chunks(
+    agent_ids: list[str],
+    query: str,
+    *,
+    limit: int = 6,
+) -> list[dict[str, Any]]:
+    norm_ids = _normalize_agent_id_list(agent_ids)
+    clean_q = str(query or "").strip()
+    lim = max(1, min(20, int(limit or 6)))
+    if not norm_ids or not clean_q:
+        return []
+
+    tokens, fts_queries = _build_fts5_match_queries(clean_q)
+    placeholders = ", ".join("?" for _ in norm_ids)
+
+    async with connect_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur_names = await db.execute(
+            f"SELECT id, name FROM hub_agents WHERE id IN ({placeholders})",
+            norm_ids,
+        )
+        agent_names = {str(r["id"]): str(r["name"] or r["id"]) for r in await cur_names.fetchall()}
+        if not agent_names:
+            return []
+
+        results: list[dict[str, Any]] = []
+        seen_chunks: set[int] = set()
+
+        # 1. Exact/substring match on section_key or title first (high precision for API endpoints/methods)
+        q_low = clean_q.lower()
+        cur_exact = await db.execute(
+            f"""
+            SELECT id, agent_id, source_label, section_key, title, content
+            FROM hub_agent_doc_chunks
+            WHERE agent_id IN ({placeholders})
+              AND (LOWER(section_key) = ? OR LOWER(title) = ? OR LOWER(section_key) LIKE ? OR LOWER(title) LIKE ?)
+            ORDER BY
+                CASE
+                    WHEN LOWER(section_key) = ? THEN 0
+                    WHEN LOWER(title) = ? THEN 1
+                    WHEN LOWER(section_key) LIKE ? THEN 2
+                    ELSE 3
+                END,
+                id ASC
+            LIMIT ?
+            """,
+            (*norm_ids, q_low, q_low, f"%{q_low}%", f"%{q_low}%", q_low, q_low, f"%{q_low}%", lim),
+        )
+        for r in await cur_exact.fetchall():
+            cid = int(r["id"])
+            if cid in seen_chunks:
+                continue
+            seen_chunks.add(cid)
+            aid = str(r["agent_id"])
+            results.append(
+                {
+                    "chunk_id": cid,
+                    "agent_id": aid,
+                    "agent_name": agent_names.get(aid, aid),
+                    "source_label": str(r["source_label"] or ""),
+                    "section_key": str(r["section_key"] or ""),
+                    "title": str(r["title"] or ""),
+                    "snippet": _make_search_snippet(str(r["content"] or ""), tokens or [clean_q]),
+                }
+            )
+
+        # 2. SQLite FTS5 BM25 search
+        if _HUB_AGENT_FTS5_AVAILABLE and len(results) < lim and fts_queries:
+            for fq in fts_queries:
+                if len(results) >= lim:
+                    break
+                try:
+                    cur_fts = await db.execute(
+                        f"""
+                        SELECT c.id, c.agent_id, c.source_label, c.section_key, c.title, c.content
+                        FROM hub_agent_doc_fts f
+                        JOIN hub_agent_doc_chunks c ON c.id = f.chunk_id
+                        WHERE hub_agent_doc_fts MATCH ?
+                          AND f.agent_id IN ({placeholders})
+                        ORDER BY bm25(hub_agent_doc_fts, 4.0, 5.0, 1.0) ASC
+                        LIMIT ?
+                        """,
+                        (fq, *norm_ids, lim * 2),
+                    )
+                    for r in await cur_fts.fetchall():
+                        cid = int(r["id"])
+                        if cid in seen_chunks:
+                            continue
+                        seen_chunks.add(cid)
+                        aid = str(r["agent_id"])
+                        results.append(
+                            {
+                                "chunk_id": cid,
+                                "agent_id": aid,
+                                "agent_name": agent_names.get(aid, aid),
+                                "source_label": str(r["source_label"] or ""),
+                                "section_key": str(r["section_key"] or ""),
+                                "title": str(r["title"] or ""),
+                                "snippet": _make_search_snippet(str(r["content"] or ""), tokens or [clean_q]),
+                            }
+                        )
+                        if len(results) >= lim:
+                            break
+                except Exception:
+                    break
+
+        # 3. Ranked LIKE fallback (for environments without FTS5 or symbol-heavy endpoint paths)
+        if len(results) < lim:
+            like_terms = [t.lower() for t in tokens if len(t) >= 2][:6]
+            if not like_terms:
+                like_terms = [q_low]
+            or_clauses = " OR ".join(
+                "(LOWER(title) LIKE ? OR LOWER(section_key) LIKE ? OR LOWER(content) LIKE ?)"
+                for _ in like_terms
+            )
+            like_params: list[Any] = list(norm_ids)
+            for t in like_terms:
+                pat = f"%{t}%"
+                like_params.extend([pat, pat, pat])
+            cur_like = await db.execute(
+                f"""
+                SELECT id, agent_id, source_label, section_key, title, content
+                FROM hub_agent_doc_chunks
+                WHERE agent_id IN ({placeholders})
+                  AND ({or_clauses})
+                LIMIT 60
+                """,
+                like_params,
+            )
+            scored: list[tuple[int, int, dict[str, Any]]] = []
+            for r in await cur_like.fetchall():
+                cid = int(r["id"])
+                if cid in seen_chunks:
+                    continue
+                t_low = str(r["title"] or "").lower()
+                s_low = str(r["section_key"] or "").lower()
+                c_low = str(r["content"] or "").lower()
+                score = 0
+                for term in like_terms:
+                    if term in s_low:
+                        score += 6
+                    if term in t_low:
+                        score += 5
+                    if term in c_low:
+                        score += 2
+                if q_low in c_low or q_low in s_low or q_low in t_low:
+                    score += 10
+                scored.append((score, -cid, dict(r)))
+            scored.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+            for _sc, _ncid, r in scored:
+                cid = int(r["id"])
+                seen_chunks.add(cid)
+                aid = str(r["agent_id"])
+                results.append(
+                    {
+                        "chunk_id": cid,
+                        "agent_id": aid,
+                        "agent_name": agent_names.get(aid, aid),
+                        "source_label": str(r["source_label"] or ""),
+                        "section_key": str(r["section_key"] or ""),
+                        "title": str(r["title"] or ""),
+                        "snippet": _make_search_snippet(str(r["content"] or ""), like_terms),
+                    }
+                )
+                if len(results) >= lim:
+                    break
+
+    return results[:lim]
+
+
+async def get_hub_agent_doc_chunk(
+    agent_ids: list[str],
+    *,
+    chunk_id: int = 0,
+    section_key: str = "",
+) -> Optional[dict[str, Any]]:
+    norm_ids = _normalize_agent_id_list(agent_ids)
+    if not norm_ids:
+        return None
+    placeholders = ", ".join("?" for _ in norm_ids)
+    async with connect_db() as db:
+        db.row_factory = aiosqlite.Row
+        row = None
+        if int(chunk_id or 0) > 0:
+            cur = await db.execute(
+                f"""
+                SELECT id, agent_id, source_label, section_key, title, content
+                FROM hub_agent_doc_chunks
+                WHERE id = ? AND agent_id IN ({placeholders})
+                LIMIT 1
+                """,
+                (int(chunk_id), *norm_ids),
+            )
+            row = await cur.fetchone()
+        elif str(section_key or "").strip():
+            sk = str(section_key).strip().lower()
+            cur = await db.execute(
+                f"""
+                SELECT id, agent_id, source_label, section_key, title, content
+                FROM hub_agent_doc_chunks
+                WHERE agent_id IN ({placeholders})
+                  AND (LOWER(section_key) = ? OR LOWER(title) = ? OR LOWER(section_key) LIKE ?)
+                ORDER BY
+                    CASE
+                        WHEN LOWER(section_key) = ? THEN 0
+                        WHEN LOWER(title) = ? THEN 1
+                        ELSE 2
+                    END,
+                    id ASC
+                LIMIT 1
+                """,
+                (*norm_ids, sk, sk, f"%{sk}%", sk, sk),
+            )
+            row = await cur.fetchone()
+        if not row:
+            return None
+
+        cid = int(row["id"])
+        aid = str(row["agent_id"])
+        cur_name = await db.execute("SELECT name FROM hub_agents WHERE id = ? LIMIT 1", (aid,))
+        name_row = await cur_name.fetchone()
+        agent_name = str(name_row["name"]) if name_row else aid
+
+        cur_prev = await db.execute(
+            "SELECT id FROM hub_agent_doc_chunks WHERE agent_id = ? AND id < ? ORDER BY id DESC LIMIT 1",
+            (aid, cid),
+        )
+        prev_row = await cur_prev.fetchone()
+        cur_next = await db.execute(
+            "SELECT id FROM hub_agent_doc_chunks WHERE agent_id = ? AND id > ? ORDER BY id ASC LIMIT 1",
+            (aid, cid),
+        )
+        next_row = await cur_next.fetchone()
+
+    return {
+        "chunk_id": cid,
+        "agent_id": aid,
+        "agent_name": agent_name,
+        "source_label": str(row["source_label"] or ""),
+        "section_key": str(row["section_key"] or ""),
+        "title": str(row["title"] or ""),
+        "content": str(row["content"] or ""),
+        "prev_chunk_id": int(prev_row["id"]) if prev_row else None,
+        "next_chunk_id": int(next_row["id"]) if next_row else None,
+    }
+
+
+async def list_hub_agent_doc_sections(
+    agent_ids: list[str],
+    *,
+    filter_query: str = "",
+    limit: int = 80,
+) -> list[dict[str, Any]]:
+    norm_ids = _normalize_agent_id_list(agent_ids)
+    if not norm_ids:
+        return []
+    lim = max(1, min(200, int(limit or 80)))
+    placeholders = ", ".join("?" for _ in norm_ids)
+    filt = str(filter_query or "").strip().lower()
+    async with connect_db() as db:
+        db.row_factory = aiosqlite.Row
+        cur_names = await db.execute(
+            f"SELECT id, name FROM hub_agents WHERE id IN ({placeholders})",
+            norm_ids,
+        )
+        agent_names = {str(r["id"]): str(r["name"] or r["id"]) for r in await cur_names.fetchall()}
+        if not agent_names:
+            return []
+        if filt:
+            pat = f"%{filt}%"
+            cur = await db.execute(
+                f"""
+                SELECT id, agent_id, source_label, section_key, title, LENGTH(content) AS char_len
+                FROM hub_agent_doc_chunks
+                WHERE agent_id IN ({placeholders})
+                  AND (LOWER(title) LIKE ? OR LOWER(section_key) LIKE ? OR LOWER(source_label) LIKE ?)
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (*norm_ids, pat, pat, pat, lim),
+            )
+        else:
+            cur = await db.execute(
+                f"""
+                SELECT id, agent_id, source_label, section_key, title, LENGTH(content) AS char_len
+                FROM hub_agent_doc_chunks
+                WHERE agent_id IN ({placeholders})
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (*norm_ids, lim),
+            )
+        rows = await cur.fetchall()
+    return [
+        {
+            "chunk_id": int(r["id"]),
+            "agent_id": str(r["agent_id"]),
+            "agent_name": agent_names.get(str(r["agent_id"]), str(r["agent_id"])),
+            "source_label": str(r["source_label"] or ""),
+            "section_key": str(r["section_key"] or ""),
+            "title": str(r["title"] or ""),
+            "char_len": int(r["char_len"] or 0),
+        }
+        for r in rows
+    ]
+
+
+async def resolve_effective_chat_agents(
+    chat: dict[str, Any],
+    *,
+    owner_id: str,
+    project_memory: Optional[dict[str, Any]] = None,
+    include_secret_config: bool = False,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Resolve effective active context agents for a chat turn.
+
+    Returns `(agents, inherited_from_project)`:
+      - For `kind == "project"` and `chat["active_agent_ids"] is None`: inherits `project_memory["default_agent_ids"]`.
+      - For `kind == "chat"` and `chat["active_agent_ids"] is None`: empty list (`0` agents).
+      - When `chat["active_agent_ids"]` is a list (including `[]`): uses explicit override.
+      - Always filters out deleted or inaccessible (other-owner) agent IDs.
+    """
+    chat_explicit = chat.get("active_agent_ids")
+    kind = str(chat.get("kind") or "chat").strip().lower()
+    if chat_explicit is None:
+        if kind == "project":
+            eff_ids = _normalize_agent_id_list((project_memory or {}).get("default_agent_ids") or [])
+            inherited = True
+        else:
+            eff_ids = []
+            inherited = False
+    else:
+        eff_ids = _normalize_agent_id_list(chat_explicit)
+        inherited = False
+
+    if not eff_ids:
+        return ([], inherited)
+    agents = await get_hub_agents_by_ids(
+        eff_ids,
+        owner_id=owner_id,
+        include_secret_config=include_secret_config,
+    )
+    return (agents, inherited)

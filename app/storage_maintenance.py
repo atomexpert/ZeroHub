@@ -47,6 +47,54 @@ def orphan_uploads(ids):
             for p in root.iterdir() if p.name not in ids and p.is_dir() and not p.is_symlink()]
 
 
+def safe_remove_chat_exports(exports_dir, chat_dir):
+    exports_dir, chat_dir = Path(exports_dir), Path(chat_dir)
+    users_root_raw = config.get_effective_users_dir()
+    if not users_root_raw.is_dir() or config._is_junction_or_symlink(users_root_raw):
+        return False
+    users_root = users_root_raw.resolve()
+    chats_parent = chat_dir.parent
+    if (
+        chats_parent.name != 'chats'
+        or config._is_junction_or_symlink(chats_parent)
+        or config._is_junction_or_symlink(chat_dir)
+        or config._is_junction_or_symlink(exports_dir)
+        or exports_dir.name != 'exports'
+        or not exports_dir.is_dir()
+    ):
+        return False
+    resolved_chat = chat_dir.resolve()
+    resolved_exp = exports_dir.resolve()
+    if (
+        resolved_chat.parent != chats_parent.resolve()
+        or resolved_exp.parent != resolved_chat
+        or not resolved_exp.is_relative_to(users_root)
+    ):
+        return False
+    shutil.rmtree(resolved_exp)
+    return True
+
+
+def orphan_exports(ids):
+    users = config.get_effective_users_dir()
+    if not users.is_dir() or config._is_junction_or_symlink(users):
+        return []
+    found = []
+    for u_dir in users.iterdir():
+        if not u_dir.is_dir() or config._is_junction_or_symlink(u_dir):
+            continue
+        chats_dir = u_dir / 'chats'
+        if not chats_dir.is_dir() or config._is_junction_or_symlink(chats_dir):
+            continue
+        for cid_dir in chats_dir.iterdir():
+            if cid_dir.name in ids or not cid_dir.is_dir() or config._is_junction_or_symlink(cid_dir):
+                continue
+            exp_dir = cid_dir / 'exports'
+            if exp_dir.is_dir() and not config._is_junction_or_symlink(exp_dir):
+                found.append((exp_dir, cid_dir))
+    return found
+
+
 async def cleanup_deleted_chat(chat, shared=False):
     cid = str(chat.get('id') or '')
     if not cid or config.sanitize_chat_folder_id(cid) != cid:
@@ -69,6 +117,10 @@ async def cleanup_deleted_chat(chat, shared=False):
         sandbox_dir = summary.parent
         if summary.is_file() and not summary.is_symlink():
             summary.unlink()
+        try:
+            safe_remove_chat_exports(sandbox_dir / 'exports', sandbox_dir)
+        except OSError:
+            pass
         try:
             users_root = config.get_effective_users_dir().resolve()
             if (
@@ -176,10 +228,12 @@ async def storage_health():
         wal = tree_bytes(Path(str(db_path) + '-wal'))
         log = tree_bytes(config.DATA_DIR / 'hub_server.log')
         orphan = sum(tree_bytes(p) for p, _ in orphan_uploads(ids))
+        orphan_exp = sum(tree_bytes(p) for p, _ in orphan_exports(ids))
         return dict(db_bytes=db_size, wal_bytes=wal, db_mb=round(db_size / 1048576, 2),
-                    log_bytes=log, orphan_uploads_bytes=orphan, excess_tool_bytes=excess,
+                    log_bytes=log, orphan_uploads_bytes=orphan, orphan_exports_bytes=orphan_exp,
+                    excess_tool_bytes=excess,
                     chats_count=len(ids), messages_count=messages,
-                    total_bytes=db_size + wal + log + orphan)
+                    total_bytes=db_size + wal + log + orphan + orphan_exp)
     return await asyncio.to_thread(sizes)
 
 
@@ -242,6 +296,20 @@ async def run_maintenance(can_vacuum):
                     continue
                 if safe_remove_upload(p, root):
                     removed_cnt += 1
+            removed_exp_cnt = 0
+            for exp_p, cid_dir in orphan_exports(ids):
+                try:
+                    if now_ts - exp_p.stat().st_mtime < 600.0:
+                        continue
+                except OSError:
+                    continue
+                if safe_remove_chat_exports(exp_p, cid_dir):
+                    removed_exp_cnt += 1
+                    try:
+                        if cid_dir.is_dir() and not config._is_junction_or_symlink(cid_dir) and not any(cid_dir.iterdir()):
+                            cid_dir.rmdir()
+                    except OSError:
+                        pass
             log = config.DATA_DIR / 'hub_server.log'
             try:
                 if log.is_file() and log.stat().st_size > 10 * 1048576:
@@ -253,9 +321,9 @@ async def run_maintenance(can_vacuum):
                         f.truncate()
             except OSError:
                 pass
-            return removed_cnt
+            return removed_cnt, removed_exp_cnt
 
-        removed = await asyncio.to_thread(clean_files)
+        removed, removed_exp = await asyncio.to_thread(clean_files)
         async with database.connect_db() as db:
             await db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
             await db.execute('PRAGMA optimize')
@@ -268,4 +336,5 @@ async def run_maintenance(can_vacuum):
         after = await storage_health()
         return dict(before_bytes=before['total_bytes'], after_bytes=after['total_bytes'],
                     freed_bytes=max(0, before['total_bytes'] - after['total_bytes']),
-                    slimmed_messages=slimmed, removed_orphan_uploads=removed, vacuumed=vacuumed)
+                    slimmed_messages=slimmed, removed_orphan_uploads=removed,
+                    removed_orphan_exports=removed_exp, vacuumed=vacuumed)

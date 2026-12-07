@@ -237,7 +237,7 @@ class MultiAccountPerTabV127Tests(unittest.IsolatedAsyncioTestCase):
             up_dir = self.config.resolve_chat_uploads_dir({"id": "big-chat-127", "user_id": "admin"}, owner_username="admin")
             self.assertFalse(any(up_dir.glob("*large_prompt_input*")) if up_dir.exists() else False)
 
-            # Even if a legacy stale large_prompt_input.md sits in uploads/<chat_id>, normal prompt <=29000 does NOT mount uploads dir
+            # Even if a legacy stale large_prompt_input.md sits in uploads/<chat_id>, normal prompt <= AGY_EAGER_PROMPT_SPILL_CHARS does NOT mount uploads dir
             up_dir.mkdir(parents=True, exist_ok=True)
             (up_dir / "large_prompt_input.md").write_text("stale", encoding="utf-8")
             _ = [
@@ -248,7 +248,7 @@ class MultiAccountPerTabV127Tests(unittest.IsolatedAsyncioTestCase):
                     project_name="AlphaProj",
                     model="gemini-4-carbon-high",
                     access_mode="read_only",
-                    prompt="Обычный запрос длиной 26000 " + ("Б" * 26000),
+                    prompt="Обычный запрос длиной 12000 " + ("Б" * 12000),
                     attachments=[],
                     agy_conversation_id="c-big",
                     history_messages=[],

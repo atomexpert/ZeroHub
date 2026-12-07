@@ -345,7 +345,10 @@ def test_project_env_api_rbac_raw_gdrive_trigger_and_self_hub_lock(
 
     def _fake_resolve_project(project_name: str, user: dict[str, Any], shared: Any) -> dict[str, Any] | None:
         low = project_name.lower()
+        is_admin = user.get("role") == "admin"
         if low == "demoapp":
+            if not is_admin:
+                return None
             return {"name": "DemoApp", "path": str(proj_dir), "is_shared": False, "is_self_hub": False}
         if low == "antigravity_hub":
             return {"name": "Antigravity_Hub", "path": str(fake_hub_dir), "is_shared": False, "is_self_hub": True}
@@ -376,7 +379,7 @@ def test_project_env_api_rbac_raw_gdrive_trigger_and_self_hub_lock(
                 f"{auth.create_user_session_token(guest_user['id'], int(guest_user.get('session_version') or 1))}"
             )
 
-            # 1. Guest gets 403 Forbidden on ALL 3 routes
+            # 1a. Guest gets 404 Not Found on foreign private project `DemoApp` on ALL 3 routes
             s_get, _ = await _asgi_request(main.app, "GET", "/api/projects/DemoApp/env", cookie_header=guest_cookie)
             s_put, _ = await _asgi_request(
                 main.app,
@@ -392,7 +395,27 @@ def test_project_env_api_rbac_raw_gdrive_trigger_and_self_hub_lock(
                 cookie_header=guest_cookie,
                 json_body={"file": ".env", "direction": "import_missing"},
             )
-            assert s_get == 403 and s_put == 403 and s_sync == 403
+            assert s_get == 404 and s_put == 404 and s_sync == 404
+
+            # 1b. Guest gets 403 Forbidden on self-hub `Antigravity_Hub` on ALL 3 routes
+            sh_get, _ = await _asgi_request(
+                main.app, "GET", "/api/projects/Antigravity_Hub/env", cookie_header=guest_cookie
+            )
+            sh_put, _ = await _asgi_request(
+                main.app,
+                "PUT",
+                "/api/projects/Antigravity_Hub/env",
+                cookie_header=guest_cookie,
+                json_body={"file": ".env", "mode": "raw", "raw_content": "HACK=1\n"},
+            )
+            sh_sync, _ = await _asgi_request(
+                main.app,
+                "POST",
+                "/api/projects/Antigravity_Hub/env/sync-example",
+                cookie_header=guest_cookie,
+                json_body={"file": ".env", "direction": "import_missing"},
+            )
+            assert sh_get == 403 and sh_put == 403 and sh_sync == 403
 
             # 2. Admin GET returns complete payload
             st, data = await _asgi_request(main.app, "GET", "/api/projects/DemoApp/env", cookie_header=admin_cookie)
@@ -715,12 +738,19 @@ vm.runInContext(fs.readFileSync("app/static/app.js", "utf8"), sandbox, { filenam
   const api = context.__AGY_ADVISOR_API__;
   api.bindProjectEnvEvents();
 
-  // 1. Non-admin cannot access `env` tab
-  api.state.currentUser = { id: "g1", username: "guest", role: "user" };
-  await api.openProjectMemoryModal("AlphaBot", "env");
+  // 1a. Non-admin cannot access `env` tab on system `Antigravity_Hub` (is_self_hub)
+  api.state.currentUser = { id: "g1", username: "guest", role: "user", max_access_mode: "write_files" };
+  await api.openProjectMemoryModal("Antigravity_Hub", "env");
   assert.equal(api.state.projectMemory.activeTab, "passport");
   assert.equal(nodes.get("projMemTabEnvBtn").classList.contains("hidden"), true);
   assert.equal(nodes.get("projMemPaneEnv").classList.contains("hidden"), true);
+
+  // 1b. Non-admin sees and opens `env` tab on an accessible project (`AlphaBot`)
+  await api.openProjectMemoryModal("AlphaBot", "env");
+  assert.equal(api.state.projectMemory.activeTab, "env");
+  assert.equal(nodes.get("projMemTabEnvBtn").classList.contains("hidden"), false);
+  assert.equal(nodes.get("projMemPaneEnv").classList.contains("hidden"), false);
+  await api.closeProjectMemoryModal({ force: true });
 
   // 2. Admin opens `env` tab directly
   api.state.currentUser = { id: "admin", username: "admin", role: "admin" };

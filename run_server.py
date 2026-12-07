@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from logging.handlers import RotatingFileHandler
 import sys
 from collections.abc import Generator
 
@@ -10,6 +11,22 @@ import uvicorn
 
 from app.certs import ensure_https_certificates
 from app.config import DATA_DIR, HUB_HOST, HUB_HTTPS_PORT, HUB_PORT
+
+
+_LOG_MAX_BYTES = 20 * 1024 * 1024
+_LOG_BACKUP_COUNT = 3
+
+
+class _WindowsSafeRotatingFileHandler(RotatingFileHandler):
+    """RotatingFileHandler that swallows WinError 32 file-lock errors during rollover."""
+
+    def doRollover(self) -> None:
+        try:
+            super().doRollover()
+        except (PermissionError, OSError):
+            if self.stream is None:
+                with contextlib.suppress(OSError):
+                    self.stream = self._open()
 
 
 class _SecondaryServer(uvicorn.Server):
@@ -49,8 +66,15 @@ def main() -> None:
         sys.stderr = fh
         stdout_redirected_to_log = True
 
-    # If stdout already writes into hub_server.log, a StreamHandler would duplicate every line.
-    log_handlers: list[logging.Handler] = [logging.FileHandler(log_file, encoding="utf-8")]
+    # If stdout already writes into hub_server.log, a StreamHandler would duplicate every line,
+    # and stdout/stderr hold an open handle to the same file so disable rollover in that legacy mode.
+    file_handler: logging.Handler = _WindowsSafeRotatingFileHandler(
+        log_file,
+        maxBytes=(0 if stdout_redirected_to_log else _LOG_MAX_BYTES),
+        backupCount=(0 if stdout_redirected_to_log else _LOG_BACKUP_COUNT),
+        encoding="utf-8",
+    )
+    log_handlers: list[logging.Handler] = [file_handler]
     if not stdout_redirected_to_log:
         # Headless console / NUL may use a legacy code page: never fail on emoji / Cyrillic.
         for stream in (sys.stdout, sys.stderr):

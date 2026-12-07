@@ -71,6 +71,29 @@ GOLDEN = tuple(
         "audit_streaming_and_leaks_v169",
         "audit_frontend_and_pwa_v169",
         "sidebar_laptop_ergonomics_v170",
+        "claude_oauth_v2_cli_v171",
+        "toast_non_blocking_ux_v173",
+        "chatgpt_live_voice_v175",
+        "shared_project_env_access_v176",
+        "agy_winerror_206_cmdline_guard_v177",
+        "chat_document_generation_v178",
+        "openrouter_agent_v179",
+        "hq_return_sender_routing_v180",
+        "mobile_skeleton_and_viewport_v181",
+        "scroll_msg_start_btn_v182",
+        "docker_sandbox_service_ctl_v183",
+        "continue_turn_stop_memory_v184",
+        "xray_subscriptions_failover_v185",
+        "context_agents_v186",
+        "agy_account_profile_links",
+        "context_agents_ui_v188",
+        "multi_chat_references_v189",
+        "turn_error_diagnostics_v190",
+        "openrouter_terminal_resilience_v191",
+        "chatgpt_turn_completion_and_report_guard_v192",
+        "openrouter_autonomy_and_continuity_v193",
+        "openrouter_report_guarantee_v194",
+        "hq_return_and_perf_v195",
     )
 )
 
@@ -226,9 +249,29 @@ def check_sources():
         path for path in (ROOT / HOOKS_DIR / "pre-commit", *ROOT.glob(".agents/rules/*.md"))
         if path.is_file()
     ]
-    shell_files = sorted(ROOT.glob("*.sh"))
-    public_files = (*python_files, *static_files, *ROOT.glob("*.md"), *shell_files,
-                    *ROOT.glob("*.ps1"), ROOT / ".env.example")
+    tracked_raw = git_output("ls-files", "--cached", "-z")
+    tracked_rel = (
+        {normalize_path(p) for p in tracked_raw.split("\0") if p}
+        if tracked_raw is not None
+        else None
+    )
+
+    def _is_tracked_root(path):
+        if tracked_rel is None:
+            return True
+        return normalize_path(path.relative_to(ROOT)) in tracked_rel
+
+    root_md_files = sorted(path for path in ROOT.glob("*.md") if _is_tracked_root(path))
+    shell_files = sorted(path for path in ROOT.glob("*.sh") if _is_tracked_root(path))
+    root_ps1_files = sorted(path for path in ROOT.glob("*.ps1") if _is_tracked_root(path))
+    public_files = (
+        *python_files,
+        *static_files,
+        *root_md_files,
+        *shell_files,
+        *root_ps1_files,
+        ROOT / ".env.example",
+    )
     secret_pattern = re.compile(
         r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
         r"|GOCSPX-[A-Za-z0-9_-]{18,}|AIzaSy[A-Za-z0-9_-]{25,}"

@@ -67,8 +67,8 @@
       if (hl && eff === "light") hl.setAttribute("href", "/static/vendor/github.min.css");
     })();
   </script>
-  <link rel="stylesheet" href="/static/styles.css?v=170" />
-  <link rel="stylesheet" href="/static/ui-system.css?v=170" />
+  <link rel="stylesheet" href="/static/styles.css?v=195" />
+  <link rel="stylesheet" href="/static/ui-system.css?v=195" />
 </head>
 <body>
   <!-- ================= LOGIN OVERLAY (USERNAME + PASSWORD) ================= -->
@@ -601,6 +601,9 @@
         <div class="skeleton-banner-actions">
           <button id="skeletonImportFolderBtn" type="button" class="btn-primary btn-sm">📥 Перенести файлы…</button>
           <button id="skeletonExtraDirsBtn" type="button" class="btn-secondary btn-sm">⚙️ Папки и сервисы</button>
+          <button id="dismissSkeletonBannerBtn" type="button" class="icon-btn skeleton-banner-close-btn" title="Скрыть подсказку для этого проекта" aria-label="Скрыть подсказку">
+            <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
         </div>
       </div>
 
@@ -715,6 +718,11 @@
         <span id="mobileOutlineBookmarkDot" class="mobile-outline-bm-dot hidden" aria-hidden="true"></span>
       </button>
 
+      <!-- Floating Scroll-to-Message-Start Button -->
+      <button id="scrollMsgStartBtn" type="button" class="scroll-bottom-btn scroll-msg-start-btn hidden" title="В начало текущего ответа" aria-label="В начало текущего ответа">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="4" x2="19" y2="4"/><line x1="12" y1="9" x2="12" y2="20"/><polyline points="17 14 12 9 7 14"/></svg>
+      </button>
+
       <!-- Floating Scroll-to-Bottom Button -->
       <button id="scrollBottomBtn" type="button" class="scroll-bottom-btn hidden" title="Вниз к последнему сообщению">
         <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>
@@ -792,13 +800,13 @@
               <span id="liveVoiceSubtitle" class="live-voice-subtitle"></span>
             </div>
             <div class="live-voice-controls">
-              <select id="liveVoiceModelSelect" class="live-voice-pill live-voice-model-select" title="Турбо-модель для живого голосового диалога (не меняет модель чата)">
-                <option value="gemini-3.8-flash-low">⚡ Flash 3.8 Low</option>
-                <option value="__chat__">📌 Модель чата</option>
+              <select id="liveVoiceModelSelect" class="live-voice-pill live-voice-model-select" title="Модель ChatGPT Voice (не меняет модель чата)">
+                <option value="chatgpt_voice">🎙️ ChatGPT Voice</option>
+                <option value="chatgpt_voice_mini">⚡ ChatGPT Voice Mini</option>
               </select>
-              <button type="button" id="liveVoiceVoiceBtn" class="live-voice-pill" title="Голос синтеза речи (нажмите для смены)">🗣 Дмитрий</button>
-              <button type="button" id="liveVoiceRateBtn" class="live-voice-pill" title="Скорость речи ИИ">1.15×</button>
-              <button type="button" id="liveVoiceFlushBtn" class="live-voice-icon-btn" title="Отправить фразу сейчас">⏎</button>
+              <button type="button" id="liveVoiceVoiceBtn" class="live-voice-pill" title="Голос ChatGPT Voice (нажмите для смены)">🗣 Marin</button>
+              <button type="button" id="liveVoiceRateBtn" class="live-voice-pill hidden" title="Темп управляется интонацией в реальном времени" aria-hidden="true">Авто</button>
+              <button type="button" id="liveVoiceFlushBtn" class="live-voice-icon-btn" title="Завершить реплику и передать ход модели">⏎</button>
               <button type="button" id="liveVoiceMuteBtn" class="live-voice-icon-btn" title="Приглушить микрофон" aria-pressed="false">🎙️</button>
               <button type="button" id="liveVoiceEndBtn" class="live-voice-end-btn" title="Завершить живой голосовой диалог (Esc)">Завершить</button>
             </div>
@@ -810,15 +818,22 @@
           <div id="pendingReplyPreview" class="pending-reply-preview hidden" aria-live="polite"></div>
           <div id="referencedChatsPreview" class="referenced-chats-preview hidden" aria-live="polite"></div>
           <div id="attachmentsPreview" class="attachments-preview hidden"></div>
+          <div id="activeAgentsBar" class="active-agents-bar hidden" aria-live="polite"></div>
           <div id="composerModelHintBar" class="composer-model-hint-bar hidden" aria-live="polite"></div>
           <div class="composer-row">
-            <input id="fileUploadInput" type="file" multiple class="hidden" />
-            <button id="attachFileBtn" type="button" class="icon-btn attach-btn" title="Прикрепить файл или перетащить в чат">
-              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
-            </button>
-            <button id="mentionChatBtn" type="button" class="icon-btn mention-chat-btn hidden" title="Прикрепить контекст диалога (@ — Весь / Последнее / Выжимка)">
-              <span class="mention-at-glyph" aria-hidden="true">@</span>
-            </button>
+            <div class="composer-left-tools">
+              <input id="fileUploadInput" type="file" multiple class="hidden" />
+              <button id="attachFileBtn" type="button" class="icon-btn attach-btn" title="Прикрепить файл или перетащить в чат">
+                <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+              </button>
+              <button id="mentionChatBtn" type="button" class="icon-btn mention-chat-btn hidden" title="Прикрепить контекст диалога (@ — Весь / Последнее / Выжимка)">
+                <span class="mention-at-glyph" aria-hidden="true">@</span>
+              </button>
+              <button id="chatAgentsBtn" type="button" class="icon-btn chat-agents-btn" title="Контекстные агенты API и документации" aria-haspopup="menu" aria-expanded="false">
+                <svg class="ico chat-agents-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.315 8.685a.98.98 0 0 1 .837-.276c.47.07.802.48.968.925a2.501 2.501 0 1 0 3.214-3.214c-.446-.166-.855-.497-.925-.968a.979.979 0 0 1 .276-.837l1.61-1.61a2.404 2.404 0 0 1 1.705-.707c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/></svg>
+                <span id="chatAgentsBtnCount" class="chat-agents-count hidden">0</span>
+              </button>
+            </div>
             <textarea
               id="promptInput"
               rows="1"
@@ -1232,6 +1247,56 @@
                 <button type="button" id="openOrFromSettingsBtn" class="btn-secondary">Ключ, правила и логи →</button>
               </div>
             </div>
+
+            <div id="settingsNativeAudioCard" class="settings-native-audio-card">
+              <div class="native-audio-card-head">
+                <span class="settings-section-title">🎙️ Голосовая система ChatGPT (OpenAI Voice)</span>
+                <span id="nativeAudioStatusBadge" class="or-mini-pill is-muted">Не настроен</span>
+              </div>
+              <div class="settings-hint">
+                Единый голосовой движок OpenAI Speech-to-Speech (24 kHz PCM16, 0% GPU) с живой погодой, веб-поиском и чтением файлов проекта. Работает сразу из коробки через OpenRouter (<code>openai/gpt-audio</code>), а при добавлении ключа OpenAI автоматически переключается на прямой дуплексный <code>OpenAI Realtime</code>.
+              </div>
+              <div class="native-audio-provider-row">
+                <div class="native-audio-provider-head">
+                  <span class="native-audio-provider-label">OpenAI API Key (опционально) · голос ChatGPT</span>
+                  <span id="nativeOpenaiMaskPill" class="or-mini-pill is-muted">Не задан</span>
+                </div>
+                <div class="native-audio-provider-controls">
+                  <input id="nativeOpenaiKeyInput" type="password" class="native-audio-key-input" autocomplete="off" spellcheck="false" placeholder="sk-… (опционально: прямой OpenAI Realtime)" aria-label="API-ключ OpenAI Realtime" />
+                  <select id="nativeOpenaiVoiceSelect" class="native-audio-voice-select" title="Голос ChatGPT Voice по умолчанию">
+                    <option value="marin">Marin</option>
+                    <option value="cedar">Cedar</option>
+                    <option value="ash">Ash</option>
+                    <option value="coral">Coral</option>
+                    <option value="sage">Sage</option>
+                    <option value="verse">Verse</option>
+                    <option value="shimmer">Shimmer</option>
+                    <option value="alloy">Alloy</option>
+                  </select>
+                  <button type="button" id="testNativeOpenaiBtn" class="btn-secondary btn-xs">Тест</button>
+                  <button type="button" id="clearNativeOpenaiKeyBtn" class="btn-secondary btn-xs" title="Очистить сохранённый ключ OpenAI">✕</button>
+                </div>
+              </div>
+              <div class="native-audio-footer">
+                <span id="nativeAudioStatusHint" class="native-audio-status-hint" role="status"></span>
+                <button type="button" id="saveNativeAudioConfigBtn" class="btn-primary btn-xs">Сохранить</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="settingsAgentsCard" class="settings-agents-card">
+            <div class="settings-agents-info">
+              <div class="settings-or-title-row">
+                <span class="settings-section-title">🧩 Контекстные агенты API и документации</span>
+                <span id="settingsAgentsCountBadge" class="or-mini-pill is-muted">0</span>
+              </div>
+              <div class="settings-hint">
+                Подключаемые эксперты со справочниками, FTS5-индексом доков (Telegram Bot API, Aiogram 3, Bitget v2, Bybit v5, Binance) и внешним MCP (Context7). Ноль токенов, пока не включены в чате.
+              </div>
+            </div>
+            <div class="settings-agents-actions">
+              <button type="button" id="openAgentsModalFromSettingsBtn" class="btn-secondary btn-sm">Настроить агентов →</button>
+            </div>
           </div>
         </section>
         <section id="settingsPaneServer" class="settings-tab-pane hidden" role="tabpanel" aria-labelledby="settingsTabServerBtn">
@@ -1282,6 +1347,7 @@
               <div id="globalProxyModeGroup" class="proxy-mode-seg" role="radiogroup" aria-label="Глобальный режим прокси">
                 <button type="button" class="proxy-mode-btn active" data-proxy-mode="system_auto">Системный (авто)</button>
                 <button type="button" class="proxy-mode-btn" data-proxy-mode="custom">Свой прокси / Xray</button>
+                <button type="button" class="proxy-mode-btn" data-proxy-mode="subscription">Подписки Xray</button>
                 <button type="button" class="proxy-mode-btn" data-proxy-mode="direct">Выкл (Напрямую)</button>
               </div>
               <div id="globalProxyDetectedInfo" class="proxy-detected-info">Проверка системного прокси Windows…</div>
@@ -1296,6 +1362,82 @@
                   placeholder="vless://... | vmess://... | trojan://... | ss://... | socks5://user:pass@host:port | http://host:port"
                 />
                 <div class="settings-hint">Секреты шифруются в БД (Fernet PBKDF2) и передаются в Xray через <code>stdin</code> без записи конфигов на диск.</div>
+              </div>
+              <div id="globalProxySubscriptionBox" class="proxy-subscription-box hidden">
+                <div id="xraySubSupervisorBar" class="xray-sub-supervisor-bar">
+                  <div class="xray-sub-sup-info">
+                    <span id="xraySubSupervisorDot" class="xray-sub-dot is-idle" aria-hidden="true"></span>
+                    <div class="xray-sub-sup-texts">
+                      <div id="xraySubSupervisorStatus" class="xray-sub-sup-status">Супервизор подписок: ожидание…</div>
+                      <div id="xraySubSupervisorMeta" class="xray-sub-sup-meta">Добавьте URL подписки Xray ниже</div>
+                    </div>
+                  </div>
+                  <div class="xray-sub-sup-actions">
+                    <button type="button" id="pingAllXraySubNodesBtn" class="btn-secondary btn-sm">⚡ Пинг всех</button>
+                    <button type="button" id="syncAllXraySubsBtn" class="btn-secondary btn-sm">🔄 Обновить</button>
+                  </div>
+                </div>
+
+                <div class="xray-sub-add-form">
+                  <div class="xray-sub-add-row">
+                    <input
+                      id="xraySubTitleInput"
+                      type="text"
+                      class="field-input xray-sub-title-input"
+                      autocomplete="off"
+                      placeholder="Название (необяз., напр. Sibnet)"
+                    />
+                    <input
+                      id="xraySubUrlInput"
+                      type="url"
+                      class="field-input proxy-spec-input xray-sub-url-input"
+                      autocomplete="off"
+                      spellcheck="false"
+                      placeholder="https://example.com/sub/..."
+                    />
+                    <button type="button" id="addXraySubBtn" class="btn-secondary btn-sm">Добавить</button>
+                  </div>
+                  <div class="settings-hint">URL подписки и ключи узлов шифруются в БД (Fernet PBKDF2) и никогда не отдаются обратно в браузер.</div>
+                </div>
+
+                <div class="xray-sub-block">
+                  <div class="xray-sub-block-head">Подписки</div>
+                  <div id="xraySubsList" class="xray-subs-list"></div>
+                </div>
+
+                <div class="xray-sub-block">
+                  <div class="xray-sub-block-head">Приоритет узлов (#1 — подключение по умолчанию)</div>
+                  <div id="xraySubPriorityList" class="xray-sub-priority-list"></div>
+                </div>
+
+                <details class="xray-sub-nodes-details">
+                  <summary id="xraySubNodesSummary" class="xray-sub-nodes-summary">Все доступные узлы (0)</summary>
+                  <div id="xraySubNodesList" class="xray-sub-nodes-list"></div>
+                </details>
+
+                <div class="xray-sub-policy-box">
+                  <label class="xray-sub-check-label" for="xraySubAutoFailbackChk">
+                    <input type="checkbox" id="xraySubAutoFailbackChk" checked />
+                    <span>Автоматически возвращаться на более приоритетный узел, когда он снова оживёт</span>
+                  </label>
+                  <div class="xray-sub-intervals-grid">
+                    <label class="xray-sub-num-field" for="xraySubCheckIntervalInput">
+                      <span>Проверка узла (сек)</span>
+                      <input type="number" id="xraySubCheckIntervalInput" class="field-input" min="15" max="600" value="60" />
+                    </label>
+                    <label class="xray-sub-num-field" for="xraySubSyncHoursInput">
+                      <span>Автообновление (ч, 0=вручную)</span>
+                      <input type="number" id="xraySubSyncHoursInput" class="field-input" min="0" max="72" value="6" />
+                    </label>
+                    <label class="xray-sub-num-field" for="xraySubAllDownRetryInput">
+                      <span>Повтор при сбое всех (сек)</span>
+                      <input type="number" id="xraySubAllDownRetryInput" class="field-input" min="30" max="1800" value="180" />
+                    </label>
+                  </div>
+                  <div class="xray-sub-policy-actions">
+                    <button type="button" id="saveXraySubPolicyBtn" class="btn-secondary btn-sm">Сохранить политику</button>
+                  </div>
+                </div>
               </div>
               <div class="proxy-actions-row">
                 <button type="button" id="saveGlobalProxyBtn" class="btn-primary btn-sm">Сохранить маршрут</button>
@@ -1831,10 +1973,13 @@
           </div>
         </div>
 
-        <!-- 2 Sub-Tabs -->
+        <!-- 3 Sub-Tabs -->
         <div id="orTabsSwitch" class="help-guide-tabs or-tabs-switch" role="tablist">
           <button type="button" class="help-tab-btn active" data-or-tab="config" role="tab" aria-selected="true">
             <span>🔑 Ключ, правила и защита</span>
+          </button>
+          <button type="button" class="help-tab-btn" data-or-tab="catalog" role="tab" aria-selected="false">
+            <span>🏷 Каталог и цены</span>
           </button>
           <button type="button" class="help-tab-btn" data-or-tab="telemetry" role="tab" aria-selected="false">
             <span>📡 Модели, логи и тех. инфо</span>
@@ -1970,11 +2115,15 @@
 
           <div class="or-rules-block">
             <div class="settings-rules-head">
-              <div class="settings-section-title">Персональные правила вызова OpenRouter</div>
+              <div class="settings-section-title">Персональные правила OpenRouter</div>
               <span id="orRulesCounter" class="rules-char-counter">0 симв. · 0 / 12 КБ</span>
             </div>
-            <div class="settings-hint">
-              Действуют в 2 контурах одновременно: агент видит их в скилле перед вызовом, а сервер Hub принудительно добавляет их в <code>system</code> каждого запроса к OpenRouter.
+            <div id="orRulesModeSwitch" class="or-rules-mode-switch" role="tablist" aria-label="Режим правил OpenRouter">
+              <button type="button" class="or-rules-mode-btn active" data-or-rules-mode="mcp" role="tab" aria-selected="true">🔗 Для MCP-вызовов (второе мнение)</button>
+              <button type="button" class="or-rules-mode-btn" data-or-rules-mode="agent" role="tab" aria-selected="false">🤖 Для прямого Агента в чате</button>
+            </div>
+            <div id="orRulesModeHint" class="settings-hint">
+              Действуют только для MCP-шлюза <code>hub_openrouter</code> (второе мнение / консилиум): агент видит их в скилле перед вызовом, а сервер принудительно добавляет их в <code>system</code> каждого MCP-запроса.
             </div>
             <div id="orPresetsBar" class="or-presets-row">
               <span class="or-presets-label">Быстрые шаблоны:</span>
@@ -1988,10 +2137,69 @@
               class="field-textarea user-rules-textarea"
               placeholder="Например: Отвечай строго на русском языке, кратко и по существу. Не вызывай модели дороже $10/1M без явной просьбы пользователя…"
             ></textarea>
+            <div id="orAgentPresetsBar" class="or-presets-row hidden">
+              <span class="or-presets-label">Шаблоны агента:</span>
+              <button type="button" class="or-preset-chip" data-or-agent-preset="direct_no_preach">🔓 Прямое выполнение без морализаторства</button>
+              <button type="button" class="or-preset-chip" data-or-agent-preset="token_economy">⚡ Экономия токенов в коде</button>
+              <button type="button" class="or-preset-chip" data-or-agent-preset="clean_docs">📄 Чистовые документы</button>
+            </div>
+            <textarea
+              id="orAgentRulesTextarea"
+              rows="5"
+              class="field-textarea user-rules-textarea hidden"
+              placeholder="Персональные инструкции только для прямого агента openrouter:* в чатах и проектах (полностью изолированы от MCP-правил перевода)…"
+            ></textarea>
             <div class="settings-rules-actions">
               <button type="button" id="orSaveBottomBtn" class="btn-primary">Сохранить настройки OpenRouter</button>
               <span id="orSaveStatusHint" class="rules-saved-hint">Настройки синхронизированы</span>
             </div>
+          </div>
+        </div>
+
+        <!-- TAB 2: LIVE MODELS CATALOG & PRICING MINI-TABLE -->
+        <div id="orPaneCatalog" class="or-tab-pane hidden">
+          <div class="or-catalog-controls">
+            <input
+              id="orCatalogSearchInput"
+              type="search"
+              class="field-input or-catalog-search-input"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Поиск по каталогу (deepseek, qwen, grok, claude, llama…)"
+            />
+            <select id="orCatalogSortSelect" class="field-input or-catalog-sort-select" aria-label="Сортировка каталога">
+              <option value="popular">Популярные</option>
+              <option value="price_asc">Сначала дешевле</option>
+              <option value="price_desc">Сначала дороже</option>
+              <option value="context_desc">Макс. контекст</option>
+              <option value="newest">Новые</option>
+            </select>
+            <button type="button" id="orCatalogRefreshBtn" class="btn-secondary btn-sm" title="Обновить каталог моделей с OpenRouter">↻</button>
+          </div>
+          <div id="orCatalogFiltersBar" class="or-catalog-filters">
+            <button type="button" class="or-catalog-filter-chip" data-or-filter="pinned" aria-pressed="false">★ Избранные</button>
+            <button type="button" class="or-catalog-filter-chip" data-or-filter="tools" aria-pressed="false">🛠 Агент (Tools)</button>
+            <button type="button" class="or-catalog-filter-chip" data-or-filter="unmoderated" aria-pressed="false">🔓 Без модерации</button>
+            <button type="button" class="or-catalog-filter-chip" data-or-filter="reasoning" aria-pressed="false">🧠 Thinking</button>
+            <button type="button" class="or-catalog-filter-chip" data-or-filter="free" aria-pressed="false">🎁 Free</button>
+            <span id="orCatalogCountBadge" class="or-catalog-count-badge"></span>
+          </div>
+          <div id="orCatalogEmpty" class="empty-list-hint hidden">Модели по выбранным фильтрам не найдены.</div>
+          <div class="modes-table-wrap or-catalog-table-wrap">
+            <table id="orCatalogTable" class="modes-cheat-table or-catalog-table">
+              <thead>
+                <tr>
+                  <th class="col-center" aria-label="Избранное">★</th>
+                  <th>Модель</th>
+                  <th class="col-center">Контекст</th>
+                  <th class="col-center">Вход $/1M</th>
+                  <th class="col-center">Выход $/1M</th>
+                  <th class="col-center">Метки</th>
+                  <th class="col-center">Действие</th>
+                </tr>
+              </thead>
+              <tbody id="orCatalogBody"></tbody>
+            </table>
           </div>
         </div>
 
@@ -2440,6 +2648,21 @@
             </label>
           </div>
 
+          <div id="projDefaultAgentsCard" class="proj-settings-card">
+            <div class="proj-settings-row-head">
+              <span class="settings-section-title">🧩 Контекстные агенты проекта по умолчанию</span>
+              <button type="button" id="openAgentsModalFromProjBtn" class="btn-secondary btn-xs">Каталог агентов →</button>
+            </div>
+            <p class="settings-hint">
+              Выбранные агенты автоматически подключаются во всех вкладках этого проекта. В любой отдельной вкладке их можно отключить или переопределить в 1 клик.
+            </p>
+            <div id="projDefaultAgentsList" class="proj-default-agents-list"></div>
+            <div class="proj-mem-footer-row">
+              <span id="projDefaultAgentsStatus" class="proj-mem-sync-hint">Наследуется вкладками проекта</span>
+              <button type="button" id="saveProjDefaultAgentsBtn" class="btn-primary btn-sm">Сохранить агентов</button>
+            </div>
+          </div>
+
           <div class="proj-settings-card proj-settings-admin-only">
             <div class="proj-settings-row-head">
               <span class="settings-section-title">Основная папка проекта в Hub</span>
@@ -2502,7 +2725,7 @@
           </div>
         </div>
 
-        <!-- TAB 4: PROJECT .ENV & SECRETS MANAGER (v155, ADMIN ONLY) -->
+        <!-- TAB 4: PROJECT .ENV & SECRETS MANAGER (v155/v176) -->
         <div id="projMemPaneEnv" class="proj-mem-pane hidden">
           <div id="projEnvSecurityBanner" class="proj-env-banner" role="status"></div>
 
@@ -2528,7 +2751,7 @@
 
           <div id="projEnvTableWrap" class="proj-env-table-wrap">
             <div id="projEnvRowsList" class="proj-env-rows-list"></div>
-            <div class="proj-env-add-form">
+            <div id="projEnvAddForm" class="proj-env-add-form">
               <div class="proj-env-add-title">Добавить переменную</div>
               <div class="proj-env-add-grid">
                 <input id="projEnvNewKeyInput" type="text" class="field-input proj-env-mono" placeholder="KEY_NAME" autocomplete="off" autocapitalize="characters" spellcheck="false" />
@@ -3679,6 +3902,130 @@
     </button>
   </div>
 
+  <!-- ================= MODAL: CONTEXT AGENTS STUDIO (`hub_agents`, v=186) ================= -->
+  <div id="agentsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="agentsModalTitle">
+    <div class="modal-card agents-modal-card">
+      <div class="modal-header">
+        <h3 id="agentsModalTitle">🧩 Контекстные агенты</h3>
+        <button type="button" class="icon-btn" data-close-modal="agentsModal" title="Закрыть">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body agents-modal-body">
+        <div class="agents-section">
+          <div class="agents-section-head">
+            <span class="settings-section-title">Быстрые шаблоны в 1 клик</span>
+            <span class="field-hint-inline">Встроенный справочник + живая док-база FTS5</span>
+          </div>
+          <div id="agentPresetsBar" class="agent-presets-bar"></div>
+        </div>
+
+        <div class="agents-section">
+          <div class="agents-section-head">
+            <span class="settings-section-title">Мои агенты</span>
+            <button type="button" id="agentNewCustomBtn" class="btn-secondary btn-xs">+ Новый агент</button>
+          </div>
+          <div id="agentsCatalogList" class="agents-catalog-list"></div>
+        </div>
+
+        <div class="agents-section agents-search-section">
+          <div class="agents-section-head">
+            <span class="settings-section-title">🔍 Быстрая самопроверка поиска FTS5</span>
+            <select id="agentTestSearchSelect" class="field-input agents-search-select" aria-label="Агент для проверки поиска"></select>
+          </div>
+          <div class="agents-search-row">
+            <input id="agentTestSearchInput" type="search" class="field-input" placeholder="Например: sendMessage, ACCESS-SIGN, /v5/order/create, LOT_SIZE…" autocomplete="off" />
+            <button type="button" id="agentTestSearchBtn" class="btn-secondary btn-sm">Найти</button>
+          </div>
+          <div id="agentTestSearchResults" class="agents-search-results"></div>
+        </div>
+
+        <form id="agentEditorForm" class="agents-editor-form">
+          <input type="hidden" id="agentEditIdInput" value="" />
+          <div class="agents-section-head">
+            <span id="agentEditorHeading" class="settings-section-title">Создать своего агента</span>
+            <button type="button" id="agentResetFormBtn" class="btn-secondary btn-xs hidden">Сбросить</button>
+          </div>
+          <div class="agents-form-grid-top">
+            <div class="agents-field agents-field-icon">
+              <label for="agentIconInput" class="field-label">Иконка</label>
+              <input id="agentIconInput" type="text" class="field-input" value="🧩" maxlength="8" autocomplete="off" />
+            </div>
+            <div class="agents-field agents-field-name">
+              <label for="agentNameInput" class="field-label">Название агента</label>
+              <input id="agentNameInput" type="text" class="field-input" placeholder="Например: Bitget API v2" maxlength="120" required autocomplete="off" />
+            </div>
+            <div class="agents-field agents-field-sync">
+              <label for="agentAutoSyncSelect" class="field-label">Автообновление URL</label>
+              <select id="agentAutoSyncSelect" class="field-input">
+                <option value="0">Вручную</option>
+                <option value="6">Каждые 6 ч</option>
+                <option value="24">Каждые 24 ч</option>
+                <option value="72">Каждые 3 дня</option>
+                <option value="168">Раз в неделю</option>
+              </select>
+            </div>
+          </div>
+          <div class="agents-field">
+            <label for="agentDescInput" class="field-label">Краткое описание</label>
+            <input id="agentDescInput" type="text" class="field-input" placeholder="Для чего нужен этот эксперт" maxlength="300" autocomplete="off" />
+          </div>
+          <div class="agents-field">
+            <label for="agentSystemPromptInput" class="field-label">Системные правила эксперта (`system_prompt`)</label>
+            <textarea id="agentSystemPromptInput" rows="3" class="field-textarea" placeholder="Ключевые ограничения, запреты устаревших версий API, требования к подписи…"></textarea>
+          </div>
+          <div class="agents-field">
+            <label for="agentDocUrlsInput" class="field-label">Источники документации (по одному HTTP/HTTPS URL на строку, до 20)</label>
+            <textarea id="agentDocUrlsInput" rows="2" class="field-textarea" placeholder="https://core.telegram.org/bots/api&#10;https://raw.githubusercontent.com/..."></textarea>
+          </div>
+          <div class="agents-field">
+            <label for="agentManualDocsInput" class="field-label">Встроенный справочник / заметки Markdown (`manual_docs_md`)</label>
+            <textarea id="agentManualDocsInput" rows="4" class="field-textarea" placeholder="# Эндпоинты, таблицы параметров, чейнджлоги…"></textarea>
+          </div>
+          <div class="agents-mcp-box">
+            <div class="agents-field">
+              <label for="agentMcpModeSelect" class="field-label">Внешний MCP-сервер (опционально)</label>
+              <select id="agentMcpModeSelect" class="field-input">
+                <option value="none">Без внешнего MCP (только локальная база FTS5)</option>
+                <option value="http">HTTP / Streamable HTTP MCP (через прокси Hub)</option>
+                <option value="stdio" id="agentMcpStdioOption">Локальный stdio MCP (только админ)</option>
+              </select>
+            </div>
+            <div id="agentMcpCurrentHint" class="field-hint-inline hidden"></div>
+            <div id="agentMcpHttpBox" class="agents-mcp-sub hidden">
+              <div class="agents-field">
+                <label for="agentMcpUrlInput" class="field-label">URL внешнего MCP</label>
+                <input id="agentMcpUrlInput" type="url" class="field-input" placeholder="https://mcp.context7.com/mcp" autocomplete="off" />
+              </div>
+              <div class="agents-field">
+                <label for="agentMcpHeadersInput" class="field-label">Заголовки (`Key: Value` по строкам; оставьте пустым чтобы сохранить текущие секреты)</label>
+                <textarea id="agentMcpHeadersInput" rows="2" class="field-textarea" placeholder="Authorization: Bearer ..."></textarea>
+              </div>
+            </div>
+            <div id="agentMcpStdioBox" class="agents-mcp-sub hidden">
+              <div class="agents-field">
+                <label for="agentMcpCommandInput" class="field-label">Команда (`command`)</label>
+                <input id="agentMcpCommandInput" type="text" class="field-input" placeholder="npx или python" autocomplete="off" />
+              </div>
+              <div class="agents-field">
+                <label for="agentMcpArgsInput" class="field-label">Аргументы (по одному на строку)</label>
+                <textarea id="agentMcpArgsInput" rows="2" class="field-textarea" placeholder="-y&#10;@upstash/context7-mcp"></textarea>
+              </div>
+              <div class="agents-field">
+                <label for="agentMcpEnvInput" class="field-label">Переменные окружения (`KEY=VALUE`, зашифровано; пустое поле сохраняет старые секреты)</label>
+                <textarea id="agentMcpEnvInput" rows="2" class="field-textarea" placeholder="API_KEY=..."></textarea>
+              </div>
+            </div>
+          </div>
+          <div class="agents-form-footer">
+            <span id="agentEditorStatus" class="proj-mem-sync-hint" role="status"></span>
+            <button type="submit" id="agentSaveBtn" class="btn-primary btn-sm">Сохранить агента</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
   <!-- ================= MODAL: UNIVERSAL MINIMAL CONFIRM (AgyUI.confirm, v=150) ================= -->
   <div id="agyConfirmModal" class="modal-backdrop agy-confirm-backdrop hidden" role="alertdialog" aria-modal="true" aria-labelledby="agyConfirmTitle" aria-describedby="agyConfirmMessage">
     <div class="modal-card agy-confirm-card">
@@ -3699,9 +4046,10 @@
 
 <div id="newActionPopover" class="new-action-popover hidden ui-popover" role="menu"></div>
 <div id="welcomeProjPopover" class="new-action-popover welcome-proj-popover hidden ui-popover" role="menu"></div>
+<div id="chatAgentsPopover" class="chat-agents-popover hidden ui-popover" role="menu" aria-label="Контекстные агенты диалога"></div>
   <script src="/static/vendor/marked.min.js"></script>
   <script src="/static/vendor/highlight.min.js"></script>
-  <script src="/static/ui-shell.js?v=170"></script>
-  <script src="/static/app.js?v=170"></script>
+  <script src="/static/ui-shell.js?v=195"></script>
+  <script src="/static/app.js?v=195"></script>
 </body>
 </html>

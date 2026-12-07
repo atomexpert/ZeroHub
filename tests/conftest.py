@@ -48,9 +48,39 @@ def _close_hub_db_pool_quietly() -> None:
 _ORIG_TMPDIR_CLEANUP = tempfile.TemporaryDirectory.cleanup
 
 
+def _tmpdir_holds_active_db(tmpdir_name: str) -> bool:
+    import sys as _sys
+
+    if not tmpdir_name:
+        return False
+    db_mod = _sys.modules.get("app.database")
+    if db_mod is None:
+        return False
+    try:
+        base = Path(tmpdir_name).resolve()
+    except OSError:
+        return True
+    for raw in (getattr(db_mod, "_active_pool_path", ""), getattr(db_mod, "DB_PATH", "")):
+        if not raw:
+            continue
+        try:
+            p = Path(raw).resolve()
+            if p == base or base in p.parents:
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _tmpdir_cleanup_with_db_pool_close(self, *args, **kwargs):
-    _close_hub_db_pool_quietly()
-    return _ORIG_TMPDIR_CLEANUP(self, *args, **kwargs)
+    if _tmpdir_holds_active_db(getattr(self, "name", "")):
+        _close_hub_db_pool_quietly()
+        return _ORIG_TMPDIR_CLEANUP(self, *args, **kwargs)
+    try:
+        return _ORIG_TMPDIR_CLEANUP(self, *args, **kwargs)
+    except PermissionError:
+        _close_hub_db_pool_quietly()
+        return _ORIG_TMPDIR_CLEANUP(self, *args, **kwargs)
 
 
 tempfile.TemporaryDirectory.cleanup = _tmpdir_cleanup_with_db_pool_close

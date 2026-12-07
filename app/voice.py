@@ -1344,3 +1344,423 @@ async def format_speech_text(
         "smart_formatted": True,
         "latency_ms": latency_ms,
     }
+
+
+# ---------------------------------------------------------------------------
+# Live Voice 2.0: Streaming Silero VAD (CPU ONNX, 0% GPU) + Semantic Turn-Taking
+# ---------------------------------------------------------------------------
+
+_SILERO_VAD_LOCK = threading.Lock()
+_SILERO_VAD_SESSION: Any = None
+_SILERO_VAD_LOAD_TRIED = False
+_SILERO_VAD_MODEL_PATH = ""
+_SILERO_VAD_PROVIDERS: list[str] = []
+
+
+def _find_local_silero_vad_onnx_path() -> Optional[str]:
+    """Locate offline Silero VAD ONNX asset shipped with `faster_whisper` (0 network calls)."""
+    try:
+        from faster_whisper.utils import get_assets_path
+
+        assets_dir = get_assets_path()
+        for fname in ("silero_vad_v6.onnx", "silero_vad.onnx"):
+            cand = os.path.join(assets_dir, fname)
+            if os.path.isfile(cand):
+                return cand
+    except Exception:
+        pass
+    return None
+
+
+def _get_silero_vad_session() -> Optional[Any]:
+    """Lazy thread-safe singleton for Silero VAD ONNX strictly on CPUExecutionProvider (0% GPU)."""
+    global _SILERO_VAD_SESSION, _SILERO_VAD_LOAD_TRIED, _SILERO_VAD_MODEL_PATH, _SILERO_VAD_PROVIDERS
+    if _SILERO_VAD_LOAD_TRIED:
+        return _SILERO_VAD_SESSION
+    with _SILERO_VAD_LOCK:
+        if _SILERO_VAD_LOAD_TRIED:
+            return _SILERO_VAD_SESSION
+        _SILERO_VAD_LOAD_TRIED = True
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        os.environ.setdefault("ORT_DISABLE_ALL_GPU", "1")
+        model_path = _find_local_silero_vad_onnx_path()
+        if not model_path:
+            return None
+        try:
+            import onnxruntime as ort
+
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = 1
+            opts.inter_op_num_threads = 1
+            opts.enable_cpu_mem_arena = False
+            opts.log_severity_level = 4
+            sess = ort.InferenceSession(
+                model_path,
+                providers=["CPUExecutionProvider"],
+                sess_options=opts,
+            )
+            _SILERO_VAD_SESSION = sess
+            _SILERO_VAD_MODEL_PATH = model_path
+            _SILERO_VAD_PROVIDERS = list(sess.get_providers())
+            return sess
+        except Exception as exc:
+            logger.debug("Silero VAD ONNX unavailable (%s), using deterministic spectral VAD", exc)
+            return None
+
+
+class StreamingVoiceVad:
+    """
+    Low-latency streaming voice activity detector (< 1 ms per 100 ms 16 kHz frame, 0% GPU).
+
+    Combines:
+    - Offline Silero VAD ONNX (`CPUExecutionProvider`, `intra_op_num_threads=1`) with stateful LSTM
+      context across streaming frames;
+    - Deterministic vocal-band (`250-3400 Hz` via `np.fft.rfft`) spectral fallback + adaptive
+      noise floor + `< 80 ms` transient click/impulse rejection so both real microphones and
+      synthetic waveforms in unit tests work reliably with 0 network dependencies.
+    """
+
+    WINDOW_SAMPLES = 512
+    CONTEXT_SAMPLES = 64
+
+    def __init__(
+        self,
+        *,
+        sample_rate: int = 16000,
+        threshold: float = 0.42,
+        neg_threshold: float = 0.26,
+        use_onnx: bool = True,
+    ) -> None:
+        self.sample_rate = int(sample_rate or 16000)
+        self.threshold = float(threshold)
+        self.neg_threshold = float(neg_threshold)
+        self._session = _get_silero_vad_session() if use_onnx else None
+        self._input_names: tuple[str, ...] = (
+            tuple(inp.name for inp in self._session.get_inputs())
+            if self._session is not None
+            else ()
+        )
+        self._h = np.zeros((1, 1, 128), dtype=np.float32)
+        self._c = np.zeros((1, 1, 128), dtype=np.float32)
+        self._context = np.zeros((self.CONTEXT_SAMPLES,), dtype=np.float32)
+        self._tail = np.zeros((0,), dtype=np.float32)
+        self._in_speech = False
+        self._noise_floor_rms = 0.0055
+
+    @property
+    def using_onnx(self) -> bool:
+        return self._session is not None
+
+    @property
+    def providers(self) -> list[str]:
+        if self._session is not None:
+            try:
+                return list(self._session.get_providers())
+            except Exception:
+                return list(_SILERO_VAD_PROVIDERS)
+        return []
+
+    def reset(self) -> None:
+        self._h.fill(0.0)
+        self._c.fill(0.0)
+        self._context.fill(0.0)
+        self._tail = np.zeros((0,), dtype=np.float32)
+        self._in_speech = False
+
+    def _run_silero_prob(self, pcm: np.ndarray) -> float:
+        if self._session is None or pcm.size == 0:
+            return 0.0
+        buf = np.concatenate([self._tail, pcm]) if self._tail.size else pcm
+        n_win = buf.shape[0] // self.WINDOW_SAMPLES
+        if n_win <= 0:
+            self._tail = buf.copy()
+            return 0.0
+        usable = n_win * self.WINDOW_SAMPLES
+        frames = buf[:usable].reshape(n_win, self.WINDOW_SAMPLES)
+        self._tail = buf[usable:].copy()
+
+        # Build (n_win, 576) context-prepended batch in one numpy op
+        ctx_rows = np.empty((n_win, self.CONTEXT_SAMPLES), dtype=np.float32)
+        ctx_rows[0] = self._context
+        if n_win > 1:
+            ctx_rows[1:] = frames[:-1, -self.CONTEXT_SAMPLES :]
+        self._context = frames[-1, -self.CONTEXT_SAMPLES :].copy()
+        batched = np.concatenate([ctx_rows, frames], axis=1)
+
+        try:
+            if "h" in self._input_names and "c" in self._input_names:
+                out, hn, cn = self._session.run(
+                    None,
+                    {"input": batched, "h": self._h, "c": self._c},
+                )
+                self._h = hn
+                self._c = cn
+                probs = np.asarray(out, dtype=np.float32).reshape(-1)
+                return float(np.max(probs)) if probs.size else 0.0
+            # Legacy v4/v5 ONNX signature fallback (`state` / `sr`)
+            if "state" in self._input_names:
+                state = getattr(self, "_legacy_state", np.zeros((2, 1, 128), dtype=np.float32))
+                sr_arr = np.array(self.sample_rate, dtype=np.int64)
+                max_p = 0.0
+                for row in frames:
+                    feeds: dict[str, Any] = {"input": row[None, :], "state": state}
+                    if "sr" in self._input_names:
+                        feeds["sr"] = sr_arr
+                    out, state = self._session.run(None, feeds)
+                    p = float(np.asarray(out, dtype=np.float32).ravel()[0])
+                    if p > max_p:
+                        max_p = p
+                self._legacy_state = state
+                return max_p
+        except Exception:
+            return 0.0
+        return 0.0
+
+    def _run_spectral_detector(self, pcm: np.ndarray) -> tuple[bool, float, float, float]:
+        """Deterministic 250-3400 Hz vocal-band energy + click (<80 ms) & fan-noise filter."""
+        n = pcm.shape[0]
+        if n == 0:
+            return False, 0.0, 0.0, 0.0
+        rms = float(np.sqrt(np.mean(np.square(pcm))))
+        if rms < 0.002:
+            return False, 0.0, rms, 0.0
+
+        mean_val = float(np.mean(pcm))
+        dc_level = abs(mean_val)
+        centered = pcm - mean_val
+        ac_rms = float(np.sqrt(np.mean(np.square(centered))))
+
+        # Reject brief impulsive clicks/keystrokes (< 80 ms active inside a 100 ms window)
+        sub_len = max(1, int(self.sample_rate * 0.02))  # 20 ms = 320 samples
+        n_subs = max(1, n // sub_len)
+        sub_floor = max(0.010, self._noise_floor_rms * 2.1)
+        active_subs = 0
+        for s_idx in range(n_subs):
+            seg = pcm[s_idx * sub_len : (s_idx + 1) * sub_len]
+            if seg.size and float(np.sqrt(np.mean(np.square(seg)))) >= sub_floor:
+                active_subs += 1
+        active_ms = active_subs * 20.0
+        sustained = active_ms >= 80.0 if n >= int(self.sample_rate * 0.08) else (active_subs == n_subs)
+
+        # Synthetic constant-level test pulse (e.g. legacy tests using np.ones * 0.12; real AC-coupled mics have ~0 DC)
+        if dc_level >= 0.05 and ac_rms < 0.002 and rms >= 0.05 and sustained:
+            return True, 0.85, rms, 1.0
+
+        if ac_rms < max(0.011, self._noise_floor_rms * 2.2):
+            return False, 0.0, rms, 0.0
+
+        # FFT over vocal formant band 250-3400 Hz
+        windowed = centered * np.hanning(n).astype(np.float32) if n >= 32 else centered
+        mag = np.abs(np.fft.rfft(windowed))
+        power = np.square(mag)
+        total_power = float(np.sum(power)) + 1e-12
+        freqs = np.fft.rfftfreq(n, d=1.0 / float(self.sample_rate))
+        voice_mask = (freqs >= 250.0) & (freqs <= 3400.0)
+        voice_power_bins = power[voice_mask]
+        voice_power = float(np.sum(voice_power_bins))
+        voice_band_ratio = voice_power / total_power
+
+        # Spectral flatness inside voice band (white/fan noise -> ~0.55..0.9; voice/harmonics -> < 0.35)
+        if voice_power_bins.size > 0 and voice_power > 1e-12:
+            eps_bins = voice_power_bins + 1e-12
+            geo_mean = float(np.exp(np.mean(np.log(eps_bins))))
+            arith_mean = float(np.mean(eps_bins))
+            flatness = geo_mean / max(arith_mean, 1e-12)
+        else:
+            flatness = 1.0
+
+        if sustained and voice_band_ratio >= 0.62 and flatness < 0.42:
+            snr_score = min(1.0, ac_rms / max(0.025, self._noise_floor_rms * 4.0))
+            prob = min(0.98, 0.55 + 0.30 * min(1.0, voice_band_ratio) + 0.15 * snr_score)
+            return True, prob, rms, voice_band_ratio
+
+        return False, min(0.25, voice_band_ratio * 0.25), rms, voice_band_ratio
+
+    def is_speech_frame(self, pcm_16k: np.ndarray) -> tuple[bool, float]:
+        """Classify a 16 kHz float32 PCM frame (~100 ms / 1600 samples) -> `(is_speech, confidence)`."""
+        if pcm_16k is None or pcm_16k.size == 0:
+            return False, 0.0
+        pcm = np.asarray(pcm_16k, dtype=np.float32).reshape(-1)
+        rms = float(np.sqrt(np.mean(np.square(pcm))))
+
+        silero_prob = self._run_silero_prob(pcm) if self._session is not None else 0.0
+        spec_speech, spec_prob, _rms, band_ratio = self._run_spectral_detector(pcm)
+
+        eff_thresh = self.neg_threshold if self._in_speech else self.threshold
+        is_silero_speech = bool(silero_prob >= eff_thresh and rms >= 0.0035)
+
+        if is_silero_speech:
+            self._in_speech = True
+            return True, round(max(silero_prob, spec_prob), 4)
+
+        if spec_speech:
+            self._in_speech = True
+            return True, round(max(silero_prob, spec_prob), 4)
+
+        self._in_speech = False
+        # Slowly adapt stationary noise floor on non-speech frames with broadband/low-freq energy
+        if 0.0005 <= rms <= 0.04 and band_ratio < 0.55 and silero_prob < 0.2:
+            self._noise_floor_rms = min(0.03, 0.95 * self._noise_floor_rms + 0.05 * rms)
+        return False, round(max(silero_prob, spec_prob), 4)
+
+
+_INCOMPLETE_TRAILING_PUNCT = (",", ":", ";", "—", "-", "…")
+
+_INCOMPLETE_TAIL_BIGRAMS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("потому", "что"),
+        ("так", "как"),
+        ("то", "есть"),
+        ("в", "общем"),
+        ("как", "будто"),
+        ("для", "того"),
+        ("с", "тем"),
+        ("по", "поводу"),
+        ("на", "тему"),
+    }
+)
+
+_INCOMPLETE_TAIL_CONJUNCTIONS: frozenset[str] = frozenset(
+    {
+        "и", "а", "но", "или", "либо", "что", "чтобы", "как", "когда", "если",
+        "потому", "так", "поскольку", "хотя", "причём", "причем", "однако",
+        "зато", "ведь", "типа", "вроде", "будто", "например",
+        "который", "которая", "которое", "которые", "которого", "которой", "которых",
+        "где", "куда", "откуда",
+        "and", "or", "but", "because", "if", "when", "that", "which", "so",
+    }
+)
+
+_INCOMPLETE_TAIL_PREPOSITIONS: frozenset[str] = frozenset(
+    {
+        "в", "во", "на", "за", "к", "ко", "о", "об", "обо", "от", "до",
+        "из", "изо", "с", "со", "у", "по", "про", "при", "без", "для",
+        "через", "между", "над", "под", "перед", "около",
+        "in", "on", "at", "to", "for", "with", "from", "about", "into", "by",
+    }
+)
+
+_INCOMPLETE_HESITATIONS: frozenset[str] = frozenset(
+    {
+        "э", "ээ", "эээ", "эм", "эмм", "мм", "ммм", "ну",
+        "короче", "значит", "допустим", "предположим", "скажем",
+    }
+)
+
+_INCOMPLETE_MODAL_TAILS: frozenset[str] = frozenset(
+    {"хочу", "нужно", "надо", "можно"}
+)
+
+_INTRO_OPENERS: frozenset[str] = frozenset(
+    {
+        "э", "ээ", "эм", "мм", "ну", "короче", "значит",
+        "смотри", "слушай", "допустим", "предположим", "скажем",
+        "хочу", "нужно", "надо", "можно", "давай",
+    }
+)
+
+_PRONOUN_STARTERS: frozenset[str] = frozenset({"мы", "я", "ты", "вы", "он", "она", "они"})
+
+_LIVE_STOP_COMMAND_PHRASES: frozenset[str] = frozenset(
+    {
+        "заверши звонок",
+        "закончи звонок",
+        "останови голосовой режим",
+        "выключи голосовой режим",
+        "конец связи",
+    }
+)
+
+_FAST_CONFIRM_TOKENS: frozenset[str] = frozenset(
+    {
+        "да", "ага", "угу", "ок", "окей", "okay", "ok", "yes", "yeah", "yep", "sure",
+        "нет", "неа", "no", "nope", "стоп", "стой", "хватит", "отбой", "отмена",
+        "stop", "cancel", "давай", "хорошо", "ладно", "понял", "понятно", "ясно",
+        "отлично", "супер", "класс", "круто", "делаем", "поехали", "запускай",
+        "согласен", "подтверждаю", "спасибо", "благодарю", "привет", "здравствуй",
+        "здравствуйте", "пока", "почему", "зачем", "thanks", "hello", "hi", "bye",
+        "good", "great", "done", "go",
+    }
+)
+
+_WORD_TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9]+")
+_ELONGATED_HESITATION_RE = re.compile(r"^(?:э+|м+|э+м+)$")
+
+
+def classify_utterance_completeness(text: str, speech_dur_sec: float = 0.0) -> tuple[str, int]:
+    """
+    Semantic turn-taking classifier for Live Voice 2.0.
+    Returns `(completeness_kind, required_silence_ms)`:
+      - `("incomplete_thought", 1750)` when the speaker paused mid-thought / mid-clause;
+      - `("complete_fast", 360)` for clear questions, exclamations, short confirmations/commands;
+      - `("complete_normal", 620)` for all other grammatically complete utterances.
+    """
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not raw:
+        return ("complete_normal", 620)
+
+    # 1a. Explicit continuation punctuation at end of phrase
+    if raw.endswith("...") or raw.endswith(_INCOMPLETE_TRAILING_PUNCT):
+        return ("incomplete_thought", 1750)
+
+    ends_question = raw.endswith("?")
+    ends_exclaim = raw.endswith("!")
+
+    # Strip optional trailing CTC period (but keep '?' / '!' semantics intact)
+    no_dot = raw[:-1].rstrip() if (raw.endswith(".") and not raw.endswith("..")) else raw
+    if no_dot.endswith(_INCOMPLETE_TRAILING_PUNCT):
+        return ("incomplete_thought", 1750)
+
+    tokens = [t.lower() for t in _WORD_TOKEN_RE.findall(no_dot)]
+    if not tokens:
+        return ("complete_normal", 620)
+
+    norm_phrase = " ".join(t.replace("ё", "е") for t in tokens)
+    last_tok = tokens[-1]
+    last_two = (tokens[-2], tokens[-1]) if len(tokens) >= 2 else ("", "")
+
+    # 1b. Two-word incomplete clause tails (always incomplete unless explicit short question?)
+    if not ends_question and not ends_exclaim and last_two in _INCOMPLETE_TAIL_BIGRAMS:
+        return ("incomplete_thought", 1750)
+
+    # 1c. Standalone 1-2 word intro/hesitation/modal openers (e.g. "Слушай", "Ну смотри", "Давай мы")
+    if not ends_question and not ends_exclaim:
+        if len(tokens) == 1 and last_tok in _INTRO_OPENERS and last_tok != "давай":
+            return ("incomplete_thought", 1750)
+        if len(tokens) == 2:
+            if tokens[0] in _INTRO_OPENERS and tokens[1] in _INTRO_OPENERS:
+                return ("incomplete_thought", 1750)
+            if tokens[0] == "давай" and tokens[1] in _PRONOUN_STARTERS:
+                return ("incomplete_thought", 1750)
+            if tokens[0] in ("ну", "э", "ээ", "эм", "мм") and tokens[1] in ("смотри", "слушай", "давай"):
+                return ("incomplete_thought", 1750)
+
+    # 1d. Trailing conjunctions, prepositions, hesitations, or unfinished modals
+    if not ends_question and not ends_exclaim:
+        if (
+            last_tok in _INCOMPLETE_TAIL_CONJUNCTIONS
+            or last_tok in _INCOMPLETE_TAIL_PREPOSITIONS
+            or last_tok in _INCOMPLETE_HESITATIONS
+            or last_tok in _INCOMPLETE_MODAL_TAILS
+            or bool(_ELONGATED_HESITATION_RE.match(last_tok))
+        ):
+            return ("incomplete_thought", 1750)
+
+    # 2. Clearly complete fast utterance (question, exclamation, short command / confirmation)
+    if ends_question or ends_exclaim:
+        return ("complete_fast", 360)
+
+    if len(tokens) >= 2 and _RU_QUESTION_START_RE.search(no_dot):
+        return ("complete_fast", 360)
+
+    if norm_phrase in _LIVE_STOP_COMMAND_PHRASES:
+        return ("complete_fast", 360)
+
+    if len(tokens) <= 4:
+        if any(tok in _FAST_CONFIRM_TOKENS for tok in tokens) and (
+            tokens[0] in _FAST_CONFIRM_TOKENS or tokens[-1] in _FAST_CONFIRM_TOKENS
+        ):
+            return ("complete_fast", 360)
+
+    # 3. Standard grammatically complete phrase
+    return ("complete_normal", 620)

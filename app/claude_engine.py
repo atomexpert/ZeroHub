@@ -25,6 +25,7 @@ import signal
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -40,7 +41,6 @@ from .agy_engine import (
     MAX_TOTAL_AUTO_CONTINUES,
     STREAM_ACTIVE_TOOL_TIMEOUT_SEC,
     STREAM_NETWORK_IDLE_TIMEOUT_SEC,
-    STREAM_POST_TEXT_IDLE_TIMEOUT_SEC,
     STREAM_STARTUP_IDLE_TIMEOUT_SEC,
     _augment_prompt_for_mode,
     _build_history_recovery_prompt,
@@ -51,7 +51,6 @@ from .agy_engine import (
     extract_writing_tool_paths,
     is_transient_capacity_error,
     is_transient_stream_error,
-    looks_like_completed_response,
     normalize_interrupted_tool_calls,
     register_chat_turn,
     resolve_project_dir,
@@ -86,6 +85,7 @@ from .config import (
 CLAUDE_CODE_MODEL_PREFIX = "claude-code:"
 VALID_CLAUDE_EFFORTS: tuple[str, ...] = ("low", "medium", "high")
 CLAUDE_CODE_CONTEXT_WINDOW = 200_000
+CLAUDE_HIGH_REASONING_IDLE_TIMEOUT_SEC: float = 300.0
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 CLAUDE_OAUTH_BETA = "oauth-2025-04-20"
 
@@ -99,10 +99,25 @@ DEFAULT_CLAUDE_CODE_MODELS: list[dict[str, Any]] = [
 ]
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]")
+_ANSI_CURSOR_V_RE = re.compile(r"\x1b\[(?:\d*[ABEFGd]|\d*;\d*[Hf]|[Hf])")
+_ANSI_CURSOR_H_RE = re.compile(r"\x1b\[\d*C")
+_OSC8_URL_RE = re.compile(r"\x1b\]8;[^;]*;(https://[^\x07\x1b]+)(?:\x07|\x1b\\)", re.IGNORECASE)
 _OAUTH_URL_RE = re.compile(
-    r"(https://(?:claude\.ai|console\.anthropic\.com)/[^\s\"'<>)\]]+)",
+    r"(https://(?:[a-z0-9-]+\.)*(?:claude\.(?:ai|com)|anthropic\.com)/[^\s\"'<>)\]]+)",
     re.IGNORECASE,
 )
+_URL_CONT_LINE_RE = re.compile(r"^[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+$")
+_URL_CONT_STOP_PREFIXES: tuple[str, ...] = (
+    "http://",
+    "https://",
+    "paste",
+    "press",
+    "enter",
+    "waiting",
+    "error",
+    "browser",
+)
+_OAUTH_URL_CHUNK_DEBOUNCE_SEC = 0.25
 _INSTALL_LOCK = asyncio.Lock()
 _SAFE_SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.\-\[\]]{0,79}$")
 
@@ -254,16 +269,30 @@ def parse_claude_credentials_payload(raw: str) -> dict[str, Any]:
         return {"kind": "", "oauth": {}, "token": ""}
     if not isinstance(obj, dict):
         return {"kind": "", "oauth": {}, "token": ""}
-    if obj.get("oauthToken") and not (obj.get("claudeAiOauth") or {}).get("refreshToken"):
+    raw_oauth = obj.get("claudeAiOauth") if isinstance(obj.get("claudeAiOauth"), dict) else None
+    has_refresh = bool(raw_oauth and (raw_oauth.get("refreshToken") or raw_oauth.get("refresh_token")))
+    if obj.get("oauthToken") and not has_refresh:
         return {"kind": "setup_token", "oauth": {}, "token": str(obj["oauthToken"]).strip()}
-    oauth = obj.get("claudeAiOauth") if isinstance(obj.get("claudeAiOauth"), dict) else None
-    if oauth is None and (obj.get("accessToken") or obj.get("access_token")):
+    oauth: Optional[dict[str, Any]] = None
+    if raw_oauth is not None:
+        access_tok = raw_oauth.get("accessToken") or raw_oauth.get("access_token")
+        if access_tok:
+            oauth = dict(raw_oauth)
+            oauth["accessToken"] = str(access_tok).strip()
+            refresh_tok = raw_oauth.get("refreshToken") or raw_oauth.get("refresh_token") or ""
+            if refresh_tok or "refreshToken" not in oauth:
+                oauth["refreshToken"] = str(refresh_tok).strip() if refresh_tok else ""
+            if "expiresAt" not in oauth and "expires_at" in raw_oauth:
+                oauth["expiresAt"] = raw_oauth.get("expires_at") or 0
+            if "subscriptionType" not in oauth and "subscription_type" in raw_oauth:
+                oauth["subscriptionType"] = raw_oauth.get("subscription_type") or ""
+    elif obj.get("accessToken") or obj.get("access_token"):
         oauth = {
-            "accessToken": obj.get("accessToken") or obj.get("access_token"),
-            "refreshToken": obj.get("refreshToken") or obj.get("refresh_token") or "",
+            "accessToken": str(obj.get("accessToken") or obj.get("access_token") or "").strip(),
+            "refreshToken": str(obj.get("refreshToken") or obj.get("refresh_token") or "").strip(),
             "expiresAt": obj.get("expiresAt") or obj.get("expires_at") or 0,
             "scopes": obj.get("scopes") or [],
-            "subscriptionType": obj.get("subscriptionType") or "",
+            "subscriptionType": obj.get("subscriptionType") or obj.get("subscription_type") or "",
         }
     if isinstance(oauth, dict) and oauth.get("accessToken"):
         return {"kind": "oauth", "oauth": oauth, "token": str(oauth.get("accessToken") or "")}
@@ -369,16 +398,22 @@ def materialize_account_claude_home(
 
 
 async def sync_refreshed_credentials_back(user_id: str, account_id: str, acc_dir: Path) -> bool:
-    """Re-encrypt `.credentials.json` into SQLite if Claude Code refreshed the OAuth tokens."""
-    cred_file = Path(acc_dir) / ".credentials.json"
-    if not cred_file.is_file():
+    """Re-encrypt `.credentials.json` (or `credentials.json`) into SQLite if Claude Code refreshed the OAuth tokens."""
+    disk = ""
+    for fname in (".credentials.json", "credentials.json"):
+        cred_file = Path(acc_dir) / fname
+        if not cred_file.is_file():
+            continue
+        try:
+            disk = (await asyncio.to_thread(cred_file.read_text, "utf-8")).strip()
+            if disk:
+                break
+        except Exception:
+            continue
+    if not disk:
         return False
-    try:
-        disk = (await asyncio.to_thread(cred_file.read_text, "utf-8")).strip()
-        disk_obj = json.loads(disk)
-    except Exception:
-        return False
-    disk_oauth = disk_obj.get("claudeAiOauth") if isinstance(disk_obj, dict) else None
+    parsed_disk = parse_claude_credentials_payload(disk)
+    disk_oauth = parsed_disk.get("oauth") if parsed_disk.get("kind") == "oauth" else None
     if not isinstance(disk_oauth, dict) or not disk_oauth.get("accessToken"):
         return False
     acc = await database.get_user_claude_account(user_id, account_id, include_decrypted_credentials=True)
@@ -1080,15 +1115,83 @@ def _prepare_pending_claude_proxy(
     return "custom", clean_spec, parsed.safe_label
 
 
+def _extract_oauth_url_details(text: str) -> tuple[str, bool]:
+    """Return `(url, is_complete)` from raw terminal output of `claude auth login`.
+
+    Handles OSC-8 terminal hyperlinks, Ink TUI CSI cursor movement codes, multi-line
+    wrapped URLs (2-10+ lines without requiring `=`/`&` on every continuation line),
+    and `Paste code` prompt separation.
+    """
+    raw = text or ""
+
+    # Step A: OSC-8 terminal hyperlinks before strip_ansi (never broken by column wraps)
+    osc8_fallback = ""
+    for m in _OSC8_URL_RE.finditer(raw):
+        href = m.group(1).strip().rstrip(".,;")
+        if _OAUTH_URL_RE.fullmatch(href):
+            low_href = href.lower()
+            if "oauth" in low_href or "authorize" in low_href:
+                return href, True
+            if not osc8_fallback:
+                osc8_fallback = href
+
+    # Step B: Normalize Ink TUI ANSI cursor moves before strip_ansi and isolate "Paste code" prompt
+    norm = _ANSI_CURSOR_V_RE.sub("\n", raw)
+    norm = _ANSI_CURSOR_H_RE.sub(" ", norm)
+    clean = strip_ansi(norm)
+    clean = re.sub(r"(?i)[ \t]*(?=Paste\s+code\b)", "\n", clean)
+
+    # Step C: Iterative multi-line URL joining across 2-10+ lines
+    lines = clean.splitlines()
+    candidates: list[tuple[str, bool]] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        matches = list(_OAUTH_URL_RE.finditer(line))
+        if not matches:
+            i += 1
+            continue
+        next_i = i + 1
+        for m in matches:
+            cand = m.group(1)
+            after_in_line = line[m.end():]
+            if after_in_line.strip():
+                # More non-whitespace text follows on the same line -> URL ended here
+                candidates.append((cand.rstrip(".,;"), True))
+                continue
+            complete = False
+            j = i + 1
+            while j < len(lines):
+                seg = lines[j].strip()
+                if not seg:
+                    complete = True
+                    break
+                if (
+                    any(ch.isspace() for ch in seg)
+                    or seg.lower().startswith(_URL_CONT_STOP_PREFIXES)
+                    or not _URL_CONT_LINE_RE.fullmatch(seg)
+                ):
+                    complete = True
+                    break
+                cand += seg
+                j += 1
+            candidates.append((cand.rstrip(".,;"), complete))
+            next_i = max(next_i, j)
+        i = next_i
+
+    for cand, complete in candidates:
+        low = cand.lower()
+        if "oauth" in low or "authorize" in low:
+            return cand, complete
+    if osc8_fallback:
+        return osc8_fallback, True
+    if candidates:
+        return candidates[0]
+    return "", False
+
+
 def extract_oauth_url(text: str) -> str:
-    clean = strip_ansi(text or "")
-    # Re-join URLs wrapped across terminal lines
-    joined = re.sub(r"(https://\S+)\r?\n(\S+)", lambda m: m.group(1) + m.group(2) if "=" in m.group(2) or "&" in m.group(2) else m.group(0), clean)
-    for cand in _OAUTH_URL_RE.findall(joined):
-        if "oauth" in cand.lower() or "authorize" in cand.lower():
-            return cand.rstrip(".,;")
-    found = _OAUTH_URL_RE.findall(joined)
-    return found[0].rstrip(".,;") if found else ""
+    return _extract_oauth_url_details(text)[0]
 
 
 def _cleanup_pending_dir(p: Path) -> None:
@@ -1200,6 +1303,28 @@ async def start_claude_oauth_flow(
         await asyncio.to_thread(_cleanup_pending_dir, pending)
         raise
 
+    url_delay_task: Optional[asyncio.Task] = None
+
+    def _cancel_url_delay() -> None:
+        nonlocal url_delay_task
+        t, url_delay_task = url_delay_task, None
+        if t is not None and not t.done():
+            t.cancel()
+
+    def _schedule_url_delay() -> None:
+        nonlocal url_delay_task
+        _cancel_url_delay()
+
+        async def _delayed_set() -> None:
+            try:
+                await asyncio.sleep(_OAUTH_URL_CHUNK_DEBOUNCE_SEC)
+                if fl.verification_url:
+                    fl.url_event.set()
+            except asyncio.CancelledError:
+                return
+
+        url_delay_task = asyncio.create_task(_delayed_set())
+
     async def _reader(stream: Optional[asyncio.StreamReader]) -> None:
         if stream is None:
             return
@@ -1208,17 +1333,24 @@ async def start_claude_oauth_flow(
             if not chunk:
                 break
             fl.output = (fl.output + chunk.decode("utf-8", errors="replace"))[-20000:]
-            if not fl.verification_url:
-                url = extract_oauth_url(fl.output)
+            if fl.status in ("waiting_url", "waiting_code"):
+                url, is_complete = _extract_oauth_url_details(fl.output)
                 if url:
                     fl.verification_url = url
                     if fl.status == "waiting_url":
                         fl.status = "waiting_code"
-                    fl.url_event.set()
+                    if is_complete:
+                        _cancel_url_delay()
+                        fl.url_event.set()
+                    elif not fl.url_event.is_set():
+                        _schedule_url_delay()
 
     async def _read_both() -> None:
-        await asyncio.gather(_reader(fl.proc.stdout), _reader(fl.proc.stderr), return_exceptions=True)
-        fl.url_event.set()
+        try:
+            await asyncio.gather(_reader(fl.proc.stdout), _reader(fl.proc.stderr), return_exceptions=True)
+        finally:
+            _cancel_url_delay()
+            fl.url_event.set()
 
     fl.reader_task = asyncio.create_task(_read_both())
     _OAUTH_FLOWS[flow_id] = fl
@@ -1269,14 +1401,15 @@ async def cancel_claude_oauth_flow(user_id: str, flow_id: str) -> bool:
 
 
 def _read_pending_credentials(pending: Path) -> str:
-    f = pending / ".credentials.json"
-    if f.is_file():
-        try:
-            txt = f.read_text(encoding="utf-8").strip()
-            if txt and parse_claude_credentials_payload(txt)["kind"] == "oauth":
-                return txt
-        except OSError:
-            return ""
+    for fname in (".credentials.json", "credentials.json"):
+        f = pending / fname
+        if f.is_file():
+            try:
+                txt = f.read_text(encoding="utf-8").strip()
+                if txt and parse_claude_credentials_payload(txt)["kind"] == "oauth":
+                    return txt
+            except OSError:
+                continue
     return ""
 
 
@@ -1337,11 +1470,36 @@ async def _finalize_account(
     return acc
 
 
+def normalize_claude_oauth_code_input(raw_code: str) -> str:
+    """Normalize user OAuth code input: supports `CODE#STATE`, full callback URL, or query string."""
+    compact = re.sub(r"\s+", "", str(raw_code or ""))
+    if not compact:
+        return ""
+    low = compact.lower()
+    is_url = low.startswith(("http://", "https://"))
+    if is_url or compact.startswith("?") or "code=" in low:
+        target = compact if is_url else (compact if compact.startswith("?") else f"?{compact}")
+        try:
+            parts = urllib.parse.urlsplit(target)
+            q_params = urllib.parse.parse_qs(parts.query, keep_blank_values=False)
+            frag = parts.fragment or ""
+            f_params = urllib.parse.parse_qs(frag.lstrip("?"), keep_blank_values=False) if "=" in frag else {}
+            code_val = (q_params.get("code") or f_params.get("code") or [""])[0].strip()
+            if code_val:
+                state_val = (q_params.get("state") or f_params.get("state") or [""])[0].strip()
+                if not state_val and frag and "=" not in frag:
+                    state_val = frag.strip()
+                return f"{code_val}#{state_val}" if state_val else code_val
+        except Exception:
+            pass
+    return compact
+
+
 async def submit_claude_oauth_code(user_id: str, flow_id: str, code: str) -> dict[str, Any]:
     fl = _OAUTH_FLOWS.get(str(flow_id or ""))
     if not fl or fl.user_id != str(user_id or ""):
         raise ValueError("Сессия входа не найдена или истекла")
-    clean_code = re.sub(r"\s+", "", str(code or ""))
+    clean_code = normalize_claude_oauth_code_input(code)
     if not clean_code:
         raise ValueError("Введите код подтверждения с экрана браузера")
     if fl.proc is None or fl.proc.stdin is None:
@@ -1488,6 +1646,8 @@ def resolve_claude_security_matrix(
     allow_hub_openrouter: bool = False,
     allow_hub_sandbox: bool = False,
     allow_hub_host: bool = True,
+    allow_hub_docs: bool = False,
+    allow_hub_agents: bool = False,
     sandbox_network: str = "internet",
 ) -> dict[str, Any]:
     no_shell = (not is_admin) if force_no_host_shell is None else bool(force_no_host_shell)
@@ -1519,15 +1679,23 @@ def resolve_claude_security_matrix(
         allowed.append("mcp__hub_openrouter__*")
     if eff_sandbox:
         allowed.append("mcp__hub_sandbox__*")
-    return {
+    if allow_hub_docs:
+        allowed.append("mcp__hub_docs__*")
+    if allow_hub_agents:
+        allowed.append("mcp__hub_agents__*")
+    res: dict[str, Any] = {
         "permission_mode": perm,
         "disallowed_tools": disallowed,
         "allowed_tools": allowed,
         "allow_hub_openrouter": bool(allow_hub_openrouter),
         "allow_hub_sandbox": eff_sandbox,
         "allow_hub_host": eff_host_mcp,
+        "allow_hub_agents": bool(allow_hub_agents),
         "tier": tier,
     }
+    if allow_hub_docs:
+        res["allow_hub_docs"] = True
+    return res
 
 
 def write_claude_mcp_config(
@@ -1536,6 +1704,8 @@ def write_claude_mcp_config(
     openrouter_url: str = "",
     sandbox_url: str = "",
     host_url: str = "",
+    docs_url: str = "",
+    agents_url: str = "",
 ) -> Path:
     servers: dict[str, Any] = {}
     if openrouter_url:
@@ -1544,9 +1714,22 @@ def write_claude_mcp_config(
         servers["hub_sandbox"] = {"type": "http", "url": sandbox_url}
     if host_url:
         servers["hub_host"] = {"type": "http", "url": host_url}
+    if docs_url:
+        servers["hub_docs"] = {"type": "http", "url": docs_url}
+    if agents_url:
+        servers["hub_agents"] = {"type": "http", "url": agents_url}
     path = Path(acc_dir) / "mcp_hub_runtime.json"
     _atomic_write_secret(path, json.dumps({"mcpServers": servers}, ensure_ascii=False, indent=2))
     return path
+
+
+DOCS_EXPORT_PROMPT_NOTE = (
+    "Для создания и отправки пользователю готовых файлов документов "
+    "(`.docx`, `.pdf`, `.xlsx`, `.csv`, `.tsv`, `.rtf`, `.html`, `.md`, `.txt`, `.json`) "
+    "вызывай MCP-инструмент `hub_docs` (`mcp__hub_docs__export_document`; "
+    "для договоров, заявлений, актов и официальных бумаг задавай `style_preset=\"legal\"`) "
+    "и вставляй в ответ карточку скачивания `![Краткая подпись](file:///...)` из результата."
+)
 
 
 HOST_SERVICES_PROMPT_NOTE = (
@@ -1633,7 +1816,7 @@ def prepare_claude_turn_argv_and_stdin(
     add_dirs: Optional[list[Path]] = None,
     max_cmd_chars: int = 7200,
 ) -> tuple[list[str], str]:
-    """Build safe Claude CLI argv and stdin prompt, spilling excess `system_prompt` into stdin on Windows `.cmd` shims."""
+    """Build safe Claude CLI argv and stdin prompt, spilling excess `system_prompt` into stdin when cmdline exceeds OS limits."""
     args = build_claude_turn_args(
         model_slug=model_slug,
         effort=effort,
@@ -1646,7 +1829,19 @@ def prepare_claude_turn_argv_and_stdin(
     )
     argv = build_claude_exec_argv(bin_path, *args)
     is_win_cmd = bool(IS_WINDOWS and str(bin_path or "").lower().endswith((".cmd", ".bat")))
-    if not is_win_cmd or not system_prompt or len(subprocess.list2cmdline(argv)) <= max_cmd_chars:
+    if is_win_cmd:
+        eff_max_cmd = max_cmd_chars
+    elif IS_WINDOWS:
+        eff_max_cmd = max(max_cmd_chars, 24_000)
+    else:
+        eff_max_cmd = 90_000
+
+    def _measure_argv(cand_argv: list[str]) -> int:
+        if IS_WINDOWS:
+            return len(subprocess.list2cmdline(cand_argv).encode("utf-16-le")) // 2
+        return sum(len(str(a).encode("utf-8")) for a in cand_argv)
+
+    if not system_prompt or _measure_argv(argv) <= eff_max_cmd:
         return argv, prompt_text
 
     base_args = build_claude_turn_args(
@@ -1659,17 +1854,17 @@ def prepare_claude_turn_argv_and_stdin(
         add_dirs=add_dirs,
         bin_path=bin_path,
     )
-    base_cmd_len = len(subprocess.list2cmdline(build_claude_exec_argv(bin_path, *base_args)))
-    clean_sys = sanitize_claude_cmd_shim_text(system_prompt)
-    avail = max(0, max_cmd_chars - base_cmd_len - len(' --append-system-prompt ""') - 32)
+    base_cmd_len = _measure_argv(build_claude_exec_argv(bin_path, *base_args))
+    clean_sys = sanitize_claude_cmd_shim_text(system_prompt) if is_win_cmd else str(system_prompt).strip()
+    avail = max(0, eff_max_cmd - base_cmd_len - len(' --append-system-prompt ""') - 32)
     if avail >= 200:
         cut = clean_sys[:avail]
-        sep_idx = cut.rfind(" | ")
+        sep_idx = cut.rfind(" | ") if is_win_cmd else cut.rfind("\n")
         if sep_idx >= int(avail * 0.5):
-            head_sys = cut[:sep_idx].strip()
+            head_sys = cut[:sep_idx].rstrip()
         else:
             sp_idx = cut.rfind(" ")
-            head_sys = cut[:sp_idx].strip() if sp_idx >= int(avail * 0.5) else cut.strip()
+            head_sys = cut[:sp_idx].rstrip() if sp_idx >= int(avail * 0.5) else cut.rstrip()
     else:
         head_sys = ""
 
@@ -1684,8 +1879,20 @@ def prepare_claude_turn_argv_and_stdin(
         bin_path=bin_path,
     )
     argv_fitted = build_claude_exec_argv(bin_path, *args_fitted)
-    while head_sys and len(subprocess.list2cmdline(argv_fitted)) > max_cmd_chars:
-        head_sys = head_sys[: max(0, len(head_sys) - 250)].rstrip()
+    while head_sys and _measure_argv(argv_fitted) > eff_max_cmd:
+        excess = _measure_argv(argv_fitted) - eff_max_cmd
+        shrink = max(250, excess // 2)
+        cut_len = max(0, len(head_sys) - shrink)
+        if cut_len < 200:
+            head_sys = ""
+        else:
+            cand = head_sys[:cut_len]
+            sep_idx = cand.rfind(" | ") if is_win_cmd else cand.rfind("\n")
+            if sep_idx >= int(cut_len * 0.5):
+                head_sys = cand[:sep_idx].rstrip()
+            else:
+                sp_idx = cand.rfind(" ")
+                head_sys = cand[:sp_idx].rstrip() if sp_idx >= int(cut_len * 0.5) else cand.rstrip()
         args_fitted = build_claude_turn_args(
             model_slug=model_slug,
             effort=effort,
@@ -1698,11 +1905,17 @@ def prepare_claude_turn_argv_and_stdin(
         )
         argv_fitted = build_claude_exec_argv(bin_path, *args_fitted)
 
-    overflow_text = system_prompt.strip()
-    if head_sys and len(clean_sys) > len(head_sys):
-        # Preserve exact remaining suffix from sanitized or raw system_prompt
-        overflow_raw = clean_sys[len(head_sys) :].lstrip(" |")
-        overflow_text = overflow_raw or overflow_text
+    if not head_sys:
+        overflow_text = clean_sys
+    elif len(clean_sys) > len(head_sys):
+        overflow_raw = (
+            clean_sys[len(head_sys) :].lstrip(" |")
+            if is_win_cmd
+            else clean_sys[len(head_sys) :].lstrip()
+        )
+        overflow_text = overflow_raw
+    else:
+        overflow_text = ""
 
     eff_stdin = (
         f"[Системные правила контура выполнения (перенесены из CLI-аргументов):]\n{overflow_text}\n\n{prompt_text}"
@@ -2189,6 +2402,7 @@ async def stream_claude_turn(
     is_continue_turn: bool = False,
     preferred_claude_account_id: str = "",
     disable_default_guardrails: bool = False,
+    active_agents: Optional[list[dict[str, Any]]] = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Execute a turn via `claude -p --output-format stream-json` and yield Hub stream events."""
     init_tools = normalize_interrupted_tool_calls(initial_tool_calls)
@@ -2324,6 +2538,8 @@ async def stream_claude_turn(
         and not force_no_host_shell
     )
     sbx_net = str((user or {}).get("sandbox_network") or "internet").strip().lower() or "internet"
+    allow_hub_docs = bool(not live_voice)
+    allow_hub_agents = bool(active_agents and not live_voice)
     sec = resolve_claude_security_matrix(
         kind=kind,
         access_mode=eff_access,
@@ -2332,6 +2548,8 @@ async def stream_claude_turn(
         allow_hub_openrouter=allow_hub_openrouter,
         allow_hub_sandbox=allow_hub_sandbox,
         allow_hub_host=allow_hub_host,
+        allow_hub_docs=allow_hub_docs,
+        allow_hub_agents=allow_hub_agents,
         sandbox_network=sbx_net,
     )
     or_url, sbx_url = await _build_user_mcp_urls(
@@ -2340,15 +2558,31 @@ async def stream_claude_turn(
         allow_hub_sandbox=bool(sec["allow_hub_sandbox"]),
         chat_id=chat_id,
     )
-    from .codex_engine import _build_host_mcp_url
+    from .codex_engine import _build_agents_mcp_url, _build_docs_mcp_url, _build_host_mcp_url
 
     host_url = await _build_host_mcp_url(
         user,
         user_id=user_id,
         allow_hub_host=bool(sec.get("allow_hub_host", False)),
     )
+    docs_url = await _build_docs_mcp_url(
+        user,
+        user_id=user_id,
+        allow_hub_docs=bool(sec.get("allow_hub_docs", False)),
+        chat_id=chat_id,
+    )
+    agents_url = await _build_agents_mcp_url(
+        user,
+        user_id=user_id,
+        allow_hub_agents=bool(sec.get("allow_hub_agents", False)),
+        chat_id=chat_id,
+    )
     if not or_url and "mcp__hub_openrouter__*" in sec["allowed_tools"]:
         sec["allowed_tools"].remove("mcp__hub_openrouter__*")
+    if not docs_url and "mcp__hub_docs__*" in sec["allowed_tools"]:
+        sec["allowed_tools"].remove("mcp__hub_docs__*")
+    if not agents_url and "mcp__hub_agents__*" in sec["allowed_tools"]:
+        sec["allowed_tools"].remove("mcp__hub_agents__*")
 
     extra_add_dirs: list[Path] = []
     if kind == "project" and proj_dir is not None:
@@ -2391,6 +2625,14 @@ async def stream_claude_turn(
         sys_parts.append(custom_rules)
     if host_url and sec.get("allow_hub_host"):
         sys_parts.append(HOST_SERVICES_PROMPT_NOTE)
+    if docs_url and sec.get("allow_hub_docs"):
+        sys_parts.append(DOCS_EXPORT_PROMPT_NOTE)
+    if agents_url and sec.get("allow_hub_agents") and active_agents:
+        from .agents_service import build_active_agents_prompt_block
+
+        agents_block = build_active_agents_prompt_block(active_agents)
+        if agents_block:
+            sys_parts.append(agents_block)
     if sec["allow_hub_sandbox"]:
         sys_parts.append(SANDBOX_PROMPT_NOTE)
     elif exec_contour == "docker_unavailable":
@@ -2419,6 +2661,11 @@ async def stream_claude_turn(
     run_state.project_dir = proj_dir
     run_state.sandbox_allowed = bool(sec["allow_hub_sandbox"])
     run_state.host_allowed = bool(sec.get("allow_hub_host", False) and host_url)
+    run_state.active_agent_ids = [
+        str(a["id"]).strip()
+        for a in (active_agents or [])
+        if isinstance(a, dict) and str(a.get("id") or "").strip()
+    ]
     run_state.extra_dirs = list(validated_extra_dirs)
     run_state.access_mode = eff_access
     run_state.model = str(model or "")
@@ -2446,7 +2693,7 @@ async def stream_claude_turn(
         aug = _augment_prompt_for_mode(
             kind=kind,
             prompt=prompt,
-            attachments=[] if (is_continue_turn and not fresh) else attachments,
+            attachments=attachments,
             is_first_turn=fresh,
             access_mode=eff_access,
             inline_hub_rules="",
@@ -2528,6 +2775,8 @@ async def stream_claude_turn(
                 openrouter_url=or_url,
                 sandbox_url=sbx_url,
                 host_url=host_url,
+                docs_url=docs_url,
+                agents_url=agents_url,
             )
             prompt_text = override_prompt if override_prompt is not None else _build_prompt(not active_session)
             turn_argv, prompt_text = prepare_claude_turn_argv_and_stdin(
@@ -2560,7 +2809,6 @@ async def stream_claude_turn(
                 yield {"type": "thinking_status", "active": True, "seq": run_state.seq}
 
             watchdog_network = False
-            watchdog_post_text = False
             got_any_line = False
             stderr_text = ""
             try:
@@ -2580,20 +2828,17 @@ async def stream_claude_turn(
                     if run_state.cancelled:
                         break
                     if not got_any_line:
-                        timeout, post_cand = STREAM_STARTUP_IDLE_TIMEOUT_SEC, False
+                        timeout = STREAM_STARTUP_IDLE_TIMEOUT_SEC
                     elif parser.has_active_tool():
-                        timeout, post_cand = STREAM_ACTIVE_TOOL_TIMEOUT_SEC, False
-                    elif parser.got_text_since_tool and looks_like_completed_response(parser.text):
-                        timeout, post_cand = STREAM_POST_TEXT_IDLE_TIMEOUT_SEC, True
+                        timeout = STREAM_ACTIVE_TOOL_TIMEOUT_SEC
+                    elif effort in ("high", "max"):
+                        timeout = CLAUDE_HIGH_REASONING_IDLE_TIMEOUT_SEC
                     else:
-                        timeout, post_cand = STREAM_NETWORK_IDLE_TIMEOUT_SEC, False
+                        timeout = STREAM_NETWORK_IDLE_TIMEOUT_SEC
                     try:
                         raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=timeout)
                     except asyncio.TimeoutError:
-                        if post_cand:
-                            watchdog_post_text = True
-                        else:
-                            watchdog_network = True
+                        watchdog_network = True
                         break
                     if not raw_line:
                         break
@@ -2634,9 +2879,7 @@ async def stream_claude_turn(
                 return
 
             err_combined = f"{parser.error_text} {stderr_text}".strip()
-            failed = bool(parser.result_is_error or (not parser.result_seen and not watchdog_post_text))
-            if watchdog_post_text and run_state.accumulated_text.strip():
-                failed = False
+            failed = bool(parser.result_is_error or not parser.result_seen)
             produced = bool(parser.text.strip() != (initial_content or "").strip() or parser.tools)
 
             # Older CLI version without `--effort` flag -> transparent fallback without `--effort`

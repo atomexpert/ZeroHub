@@ -633,6 +633,221 @@ def _extract_openrouter_error_message(status_code: int, data: dict[str, Any]) ->
     return f"Ошибка OpenRouter HTTP {status_code}"
 
 
+def _fmt_openrouter_usd_balance(amount: float) -> str:
+    val = max(0.0, float(amount))
+    if val == 0.0 or val >= 0.01:
+        return f"${val:.2f}"
+    return f"${val:.4f}"
+
+
+def _fmt_openrouter_price_per_m(price: float) -> str:
+    val = max(0.0, float(price))
+    formatted = f"{round(val, 4):.4f}".rstrip("0").rstrip(".")
+    return f"${formatted or '0'}"
+
+
+def _fmt_openrouter_token_cap(tokens: int) -> str:
+    n = int(tokens or 0)
+    if n >= 1000:
+        return f"{max(1, round(n / 1000))}k"
+    return str(n)
+
+
+def format_openrouter_human_error(
+    status_code: int,
+    raw_message: str,
+    *,
+    model_slug: str = "",
+    cached_status: Optional[dict[str, Any]] = None,
+    catalog_info: Optional[dict[str, Any]] = None,
+    max_price_limit: float = 0.0,
+) -> str:
+    """Translate raw OpenRouter HTTP/upstream errors into clear Russian diagnostics with balance & tariff."""
+    try:
+        code = int(status_code or 0)
+    except (TypeError, ValueError):
+        code = 0
+    raw = str(raw_message or "").strip()
+    low = raw.lower()
+    slug = str(model_slug or "").strip() or "openrouter"
+    status_dict = cached_status if isinstance(cached_status, dict) else {}
+    cat = catalog_info if isinstance(catalog_info, dict) else {}
+    try:
+        price_limit = max(0.0, float(max_price_limit or 0.0))
+    except (TypeError, ValueError):
+        price_limit = 0.0
+
+    # 1) HTTP 402 / Insufficient balance or API key spending limit
+    is_credits_or_limit_err = (
+        code == 402
+        or any(
+            kw in low
+            for kw in (
+                "exceeds your available credits",
+                "insufficient credits",
+                "requires more credits",
+                "more credits",
+                "fewer max_tokens",
+                "can only afford",
+                "key limit",
+                "spending limit",
+                "credit limit",
+            )
+        )
+        or (bool(re.search(r"\bafford\b", low)) and ("token" in low or "credit" in low))
+    )
+    if is_credits_or_limit_err:
+        credits_rem = _opt_float(status_dict.get("credits_remaining"))
+        limit_rem = _opt_float(status_dict.get("limit_remaining"))
+        is_key_limit = (
+            "key limit" in low
+            or "spending limit" in low
+            or "key_limit" in low
+            or (
+                limit_rem is not None
+                and limit_rem <= 0.001
+                and credits_rem is not None
+                and credits_rem > 0.01
+            )
+        )
+        if is_key_limit:
+            key_details: list[str] = []
+            if limit_rem is not None:
+                key_details.append(f"остаток лимита ключа: {_fmt_openrouter_usd_balance(limit_rem)}")
+            if credits_rem is not None:
+                key_details.append(f"баланс кошелька: {_fmt_openrouter_usd_balance(credits_rem)}")
+            key_suffix = f" ({'; '.join(key_details)})" if key_details else ""
+            return (
+                f"Для модели «{slug}» исчерпан установленный лимит расходов API-ключа OpenRouter"
+                f"{key_suffix}."
+            )
+
+        details: list[str] = []
+        if credits_rem is not None:
+            details.append(f"баланс кошелька: {_fmt_openrouter_usd_balance(credits_rem)}")
+        elif limit_rem is not None:
+            details.append(f"остаток лимита ключа: {_fmt_openrouter_usd_balance(limit_rem)}")
+
+        if cat and not cat.get("is_dynamic_pricing"):
+            in_p = _opt_float(cat.get("prompt_price_per_m")) or 0.0
+            out_p = _opt_float(cat.get("completion_price_per_m")) or 0.0
+            if in_p > 0.0 or out_p > 0.0:
+                details.append(
+                    f"тариф модели: вход {_fmt_openrouter_price_per_m(in_p)}/1M, "
+                    f"выход {_fmt_openrouter_price_per_m(out_p)}/1M"
+                )
+
+        max_comp = 0
+        if cat:
+            try:
+                max_comp = int(cat.get("max_completion_tokens") or 0)
+            except (TypeError, ValueError):
+                max_comp = 0
+        if max_comp <= 0 and raw:
+            m_up = re.search(r"up\s+to\s+([\d,]+)\s+tokens?", raw, flags=re.IGNORECASE)
+            if m_up:
+                try:
+                    max_comp = int(m_up.group(1).replace(",", ""))
+                except ValueError:
+                    max_comp = 0
+        if max_comp > 0:
+            details.append(f"макс. буфер ответа: до {_fmt_openrouter_token_cap(max_comp)} ток.")
+
+        if raw:
+            m_aff = re.search(r"can\s+only\s+afford\s+([\d,]+)", raw, flags=re.IGNORECASE)
+            if m_aff:
+                try:
+                    aff_tok = int(m_aff.group(1).replace(",", ""))
+                    if aff_tok > 0:
+                        details.append(f"доступно по балансу: ~{aff_tok} ток.")
+                except ValueError:
+                    pass
+
+        details_suffix = f" ({'; '.join(details)})" if details else ""
+        return (
+            f"Недостаточно средств на балансе OpenRouter для запуска «{slug}»: "
+            f"перед стартом генерации шлюз резервирует стоимость максимально возможного ответа модели, "
+            f"и этот резерв превысил доступный остаток{details_suffix}."
+        )
+
+    # 2) HTTP 401 / Rejected API key
+    if code == 401 or any(
+        kw in low for kw in ("invalid api key", "no auth credentials", "user not found")
+    ):
+        return (
+            f"Ключ OpenRouter отклонён шлюзом (HTTP 401) при обращении к «{slug}»: "
+            f"ключ недействителен, отозван или удалён."
+        )
+
+    # 3) HTTP 403 / Data policy, moderation or provider access restriction
+    if code == 403 or "data policy" in low:
+        eff_code = code if code in (403, 404) else 403
+        if "data policy" in low or "privacy" in low:
+            return (
+                f"Запрос к «{slug}» заблокирован настройками приватности данных вашего аккаунта "
+                f"OpenRouter (HTTP {eff_code}): нет провайдеров, подходящих под текущую политику хранения промптов."
+            )
+        if "moderation" in low or "flagged" in low:
+            return (
+                f"Запрос к «{slug}» отклонён контент-фильтром (модерацией) провайдера OpenRouter (HTTP {eff_code})."
+            )
+        raw_part = f": {raw}" if raw else ""
+        return f"Доступ к модели «{slug}» ограничен провайдером OpenRouter (HTTP {eff_code}{raw_part})."
+
+    # 4) HTTP 404 / No active providers or model unavailable
+    if code == 404 or any(kw in low for kw in ("no endpoints found", "no allowed providers")):
+        if price_limit > 0.0:
+            return (
+                f"Для модели «{slug}» в OpenRouter не найдено доступных провайдеров "
+                f"в рамках вашего потолка цены ({_fmt_openrouter_price_per_m(price_limit)}/1M) (HTTP 404)."
+            )
+        return (
+            f"Модель «{slug}» сейчас недоступна в OpenRouter или у неё нет активных провайдеров (HTTP 404)."
+        )
+
+    # 5) HTTP 429 / Rate limit
+    if code == 429 or "rate limit" in low or "rate-limited" in low:
+        return (
+            f"Превышен лимит частоты запросов (Rate Limit, HTTP 429) "
+            f"у провайдера модели «{slug}» в OpenRouter."
+        )
+
+    # 6) HTTP 400 / Context window overflow
+    if any(
+        kw in low
+        for kw in (
+            "context_length",
+            "context length",
+            "maximum context",
+            "prompt is too long",
+            "too many tokens",
+        )
+    ):
+        eff_code = code if code >= 400 else 400
+        return (
+            f"Объём запроса превысил максимальное окно контекста модели «{slug}» "
+            f"у провайдера OpenRouter (HTTP {eff_code})."
+        )
+
+    # 7) HTTP 5xx / Upstream provider overload or error
+    if code >= 500 or "overloaded" in low or "provider returned error" in low:
+        eff_code = code if code >= 500 else 502
+        raw_part = f": {raw}" if raw else ""
+        return (
+            f"Провайдер модели «{slug}» на стороне OpenRouter временно перегружен "
+            f"или вернул сбой (HTTP {eff_code}{raw_part})."
+        )
+
+    # 8) Generic fallback
+    if code > 0 and raw:
+        return f"Ошибка OpenRouter для «{slug}» (HTTP {code}): {raw}"
+    if code > 0:
+        return f"Ошибка OpenRouter для «{slug}» (HTTP {code})."
+    if raw:
+        return f"Ошибка OpenRouter для «{slug}»: {raw}"
+    return f"Ошибка OpenRouter для «{slug}»."
+
+
 def _opt_float(val: Any) -> Optional[float]:
     if val is None or val == "":
         return None
@@ -908,10 +1123,12 @@ def _normalize_catalog_model(raw: dict[str, Any]) -> Optional[dict[str, Any]]:
 
     is_batch_only = model_id.lower().endswith(":batch")
     is_deprecated = is_deprecated_openrouter_model(model_id, name, created)
+    vendor = model_id.split("/", 1)[0].strip().lower() if "/" in model_id else "other"
 
     return {
         "id": model_id,
         "name": name,
+        "vendor": vendor,
         "created": created,
         "is_batch_only": is_batch_only,
         "is_deprecated": is_deprecated,
@@ -924,7 +1141,44 @@ def _normalize_catalog_model(raw: dict[str, Any]) -> Optional[dict[str, Any]]:
         "is_dynamic_pricing": is_dynamic,
         "modality": str(arch.get("modality") or ""),
         "supports_reasoning": ("reasoning" in supported_params or "include_reasoning" in supported_params),
+        "supports_tools": bool("tools" in supported_params or "tool_choice" in supported_params),
+        "is_moderated": bool(top_provider.get("is_moderated", False)),
     }
+
+
+def get_cached_openrouter_models_snapshot() -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Non-blocking snapshot of the in-memory OpenRouter models catalog (never triggers network I/O)."""
+    items = list(_MODELS_CACHE.get("items") or [])
+    by_id = dict(_MODELS_CACHE.get("by_id") or {})
+    if items and not by_id:
+        for item in items:
+            if isinstance(item, dict) and item.get("id"):
+                by_id.setdefault(str(item["id"]).lower(), item)
+    return items, by_id
+
+
+def lookup_cached_catalog_model_sync(model_id: str) -> Optional[dict[str, Any]]:
+    """Synchronous lookup against the in-memory OpenRouter catalog cache (safe for cold-start paths)."""
+    clean = str(model_id or "").strip().lower()
+    if not clean:
+        return None
+    _, by_id = get_cached_openrouter_models_snapshot()
+    if clean in by_id:
+        return by_id[clean]
+    if ":" in clean:
+        base, suffix = clean.split(":", 1)
+        base_info = by_id.get(base)
+        if base_info:
+            if suffix == "free":
+                patched = dict(base_info)
+                patched["id"] = model_id.strip()
+                patched["prompt_price_per_m"] = 0.0
+                patched["completion_price_per_m"] = 0.0
+                patched["max_side_price_per_m"] = 0.0
+                patched["is_free"] = True
+                return patched
+            return base_info
+    return None
 
 
 async def get_openrouter_models_catalog(*, force_refresh: bool = False) -> list[dict[str, Any]]:
@@ -1002,6 +1256,7 @@ async def lookup_catalog_model(model_id: str) -> Optional[dict[str, Any]]:
             return {
                 "id": model_id.strip(),
                 "name": model_id.strip(),
+                "vendor": (model_id.strip().split("/", 1)[0].strip().lower() if "/" in model_id else "other"),
                 "created": 0,
                 "is_batch_only": False,
                 "is_deprecated": is_deprecated_openrouter_model(model_id.strip()),
@@ -1014,6 +1269,8 @@ async def lookup_catalog_model(model_id: str) -> Optional[dict[str, Any]]:
                 "is_dynamic_pricing": False,
                 "modality": "",
                 "supports_reasoning": False,
+                "supports_tools": False,
+                "is_moderated": False,
             }
         if suffix == "batch" and base in by_id:
             patched = dict(by_id[base])
@@ -1122,14 +1379,36 @@ async def search_openrouter_models(
     *,
     query: str = "",
     max_price_per_m: float = 0.0,
-    limit: int = 30,
+    limit: int = 60,
     include_deprecated: bool = False,
+    tools_only: bool = False,
+    unmoderated_only: bool = False,
+    reasoning_only: bool = False,
+    free_only: bool = False,
+    pinned_only: bool = False,
+    pinned_ids: Optional[Any] = None,
+    sort: str = "popular",
+    meta_out: Optional[dict[str, Any]] = None,
 ) -> list[dict[str, Any]]:
     items = await get_openrouter_models_catalog()
     q = (query or "").strip().lower()
     tokens = [t for t in q.split() if t]
-    cap = max(1, min(int(limit or 30), 80))
+    cap = max(1, min(int(limit or 60), 200))
     price_cap = max(0.0, float(max_price_per_m or 0.0))
+    clean_sort = str(sort or "popular").strip().lower()
+    if clean_sort not in ("popular", "price_asc", "price_desc", "context_desc", "newest"):
+        clean_sort = "popular"
+
+    pinned_set: set[str] = set()
+    if pinned_ids is not None:
+        for pid in pinned_ids:
+            p_low = str(pid or "").strip().lower()
+            if p_low.startswith("openrouter:"):
+                p_low = p_low[len("openrouter:") :].strip()
+            if "@" in p_low:
+                p_low = p_low.split("@", 1)[0].strip()
+            if p_low:
+                pinned_set.add(p_low)
 
     scored: list[tuple[int, dict[str, Any]]] = []
     popular_prefixes = (
@@ -1153,10 +1432,22 @@ async def search_openrouter_models(
                 continue
             if float(m.get("prompt_price_per_m") or 0.0) > price_cap or float(m.get("completion_price_per_m") or 0.0) > price_cap:
                 continue
+        if tools_only and not bool(m.get("supports_tools")):
+            continue
+        if unmoderated_only and bool(m.get("is_moderated")):
+            continue
+        if reasoning_only and not bool(m.get("supports_reasoning")):
+            continue
+        if free_only and not bool(m.get("is_free")):
+            continue
 
-        mid_l = m["id"].lower()
-        name_l = m["name"].lower()
-        hay = f"{mid_l} {name_l}"
+        mid_l = str(m.get("id") or "").lower()
+        if pinned_only and mid_l not in pinned_set:
+            continue
+
+        name_l = str(m.get("name") or "").lower()
+        vendor_l = str(m.get("vendor") or "").lower()
+        hay = f"{mid_l} {name_l} {vendor_l}"
         if tokens and not all(tok in hay for tok in tokens):
             continue
 
@@ -1174,11 +1465,56 @@ async def search_openrouter_models(
                 score += 100
         if any(mid_l.startswith(pref) for pref in popular_prefixes):
             score += 50
-        if m["context_length"] >= 128_000:
+        if int(m.get("context_length") or 0) >= 128_000:
             score += 10
         scored.append((score, m))
 
-    scored.sort(key=lambda pair: (-pair[0], pair[1]["id"]))
+    if clean_sort == "price_asc":
+        scored.sort(
+            key=lambda pair: (
+                1 if pair[1].get("is_dynamic_pricing") else 0,
+                float(pair[1].get("prompt_price_per_m") or 0.0)
+                + float(pair[1].get("completion_price_per_m") or 0.0),
+                float(pair[1].get("prompt_price_per_m") or 0.0),
+                -pair[0],
+                str(pair[1].get("id") or ""),
+            )
+        )
+    elif clean_sort == "price_desc":
+        scored.sort(
+            key=lambda pair: (
+                1 if pair[1].get("is_dynamic_pricing") else 0,
+                -float(pair[1].get("max_side_price_per_m") or 0.0),
+                -(
+                    float(pair[1].get("prompt_price_per_m") or 0.0)
+                    + float(pair[1].get("completion_price_per_m") or 0.0)
+                ),
+                -pair[0],
+                str(pair[1].get("id") or ""),
+            )
+        )
+    elif clean_sort == "context_desc":
+        scored.sort(
+            key=lambda pair: (
+                -int(pair[1].get("context_length") or 0),
+                -pair[0],
+                str(pair[1].get("id") or ""),
+            )
+        )
+    elif clean_sort == "newest":
+        scored.sort(
+            key=lambda pair: (
+                -int(pair[1].get("created") or 0),
+                -pair[0],
+                str(pair[1].get("id") or ""),
+            )
+        )
+    else:
+        scored.sort(key=lambda pair: (-pair[0], str(pair[1].get("id") or "")))
+
+    if meta_out is not None:
+        meta_out["total_matched"] = len(scored)
+        meta_out["total_catalog"] = len(items)
     return [pair[1] for pair in scored[:cap]]
 
 
@@ -1704,7 +2040,15 @@ async def execute_openrouter_chat(
     latency_ms = int((time.perf_counter() - t0) * 1000)
 
     if status_code >= 400 or (isinstance(resp_data, dict) and resp_data.get("error") and not resp_data.get("choices")):
-        err_msg = _extract_openrouter_error_message(status_code, resp_data)
+        raw_err_msg = _extract_openrouter_error_message(status_code, resp_data)
+        err_msg = format_openrouter_human_error(
+            status_code,
+            raw_err_msg,
+            model_slug=effective_model,
+            cached_status=bundle.get("cached_status"),
+            catalog_info=catalog_info,
+            max_price_limit=max_price_limit,
+        )
         log_row = await add_openrouter_log(
             user_id,
             chat_id=turn_ctx["chat_id"],
@@ -1723,7 +2067,7 @@ async def execute_openrouter_chat(
             items_count=0,
         )
         await notify_openrouter_user(user_id, log_entry=log_row)
-        if status_code in (402, 403):
+        if status_code in (401, 402, 403):
             schedule_openrouter_live_refresh(user_id, force=True, max_age_sec=30.0)
         return {
             "ok": False,
@@ -1738,7 +2082,21 @@ async def execute_openrouter_chat(
     first_choice = choices[0] if choices and isinstance(choices[0], dict) else {}
     choice_msg = first_choice.get("message") if isinstance(first_choice.get("message"), dict) else {}
     if isinstance(first_choice.get("error"), dict):
-        err_msg = _extract_openrouter_error_message(502, {"error": first_choice["error"]})
+        try:
+            choice_code = int(first_choice["error"].get("code") or 502)
+        except (TypeError, ValueError):
+            choice_code = 502
+        if choice_code < 400:
+            choice_code = 502
+        raw_err_msg = _extract_openrouter_error_message(choice_code, {"error": first_choice["error"]})
+        err_msg = format_openrouter_human_error(
+            choice_code,
+            raw_err_msg,
+            model_slug=effective_model,
+            cached_status=bundle.get("cached_status"),
+            catalog_info=catalog_info,
+            max_price_limit=max_price_limit,
+        )
         log_row = await add_openrouter_log(
             user_id,
             chat_id=turn_ctx["chat_id"],
@@ -2351,7 +2709,15 @@ async def execute_openrouter_utility_call(
         if status_code >= 400 or (resp_data.get("error") and not resp_data.get("choices")):
             last_status_code = status_code
             last_finish_reason = f"http_{status_code}"
-            last_err_msg = _extract_openrouter_error_message(status_code, resp_data)
+            raw_err = _extract_openrouter_error_message(status_code, resp_data)
+            last_err_msg = format_openrouter_human_error(
+                status_code,
+                raw_err,
+                model_slug=candidate_model,
+                cached_status=bundle.get("cached_status"),
+                catalog_info=cand_spec,
+                max_price_limit=max_price_limit,
+            )
             last_resp_data = resp_data
             if status_code in (401, 402, 403):
                 break
@@ -2362,9 +2728,23 @@ async def execute_openrouter_utility_call(
         choices = resp_data.get("choices") if isinstance(resp_data.get("choices"), list) else []
         first_choice = choices[0] if choices and isinstance(choices[0], dict) else {}
         if isinstance(first_choice.get("error"), dict):
-            last_status_code = 502
+            try:
+                choice_code = int(first_choice["error"].get("code") or 502)
+            except (TypeError, ValueError):
+                choice_code = 502
+            if choice_code < 400:
+                choice_code = 502
+            last_status_code = choice_code
             last_finish_reason = "upstream_error"
-            last_err_msg = _extract_openrouter_error_message(502, {"error": first_choice["error"]})
+            raw_err = _extract_openrouter_error_message(choice_code, {"error": first_choice["error"]})
+            last_err_msg = format_openrouter_human_error(
+                choice_code,
+                raw_err,
+                model_slug=candidate_model,
+                cached_status=bundle.get("cached_status"),
+                catalog_info=cand_spec,
+                max_price_limit=max_price_limit,
+            )
             last_resp_data = resp_data
             continue
 

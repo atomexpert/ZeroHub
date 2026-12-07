@@ -42,10 +42,11 @@ from .agy_engine import (
     CAPACITY_RETRY_BACKOFF_SECS,
     STREAM_ACTIVE_TOOL_TIMEOUT_SEC,
     STREAM_NETWORK_IDLE_TIMEOUT_SEC,
-    STREAM_POST_TEXT_IDLE_TIMEOUT_SEC,
     ActiveRun,
     _augment_prompt_for_mode,
     _build_history_recovery_prompt,
+    _has_real_file_write_tools,
+    _is_interim_wait_status_line,
     _parse_json_object_loose,
     _sleep_unless_cancelled,
     build_project_pulse_block,
@@ -54,7 +55,6 @@ from .agy_engine import (
     extract_writing_tool_paths,
     is_transient_capacity_error,
     is_transient_stream_error,
-    looks_like_completed_response,
     normalize_interrupted_tool_calls,
     register_chat_turn,
     resolve_project_dir,
@@ -86,6 +86,41 @@ _EFFORT_DISPLAY_LABELS: dict[str, str] = {
     "low": "Low",
 }
 _IMAGE_EXTS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+
+CODEX_STANDARD_IDLE_TIMEOUT_SEC: float = 240.0
+CODEX_HIGH_REASONING_IDLE_TIMEOUT_SEC: float = 360.0
+MAX_CODEX_CONSECUTIVE_AUTO_CONTINUES: int = 3
+MAX_CODEX_TOTAL_AUTO_CONTINUES: int = 10
+MAX_CODEX_UNFINISHED_TURN_RESUMES: int = 2
+
+_NON_USER_INTERRUPTED_TURN_STATUSES: frozenset[str] = frozenset(
+    {"interrupted", "cancelled", "canceled", "aborted"}
+)
+_CODEX_TRUNCATED_TAIL_ENDINGS: tuple[str, ...] = (":", ",", "—", "–", "…", "...")
+_CODEX_PROMISSORY_STATUS_PHRASES: tuple[str, ...] = (
+    "собираю результаты в отчет",
+    "собираю данные в отчет",
+    "сейчас оформляю",
+    "сейчас оформлю",
+    "сейчас запишу",
+    "сейчас создам",
+    "сейчас соберу",
+    "сейчас сформирую",
+    "формирую отчет",
+    "формирую итоговый",
+    "записываю отчет",
+    "перехожу к оформлению",
+    "перехожу к записи",
+    "осталось записать",
+    "осталось оформить",
+    "сначала проверю",
+    "отдельно проверю",
+    "далее проверю",
+    "далее выполню",
+    "assembling results into",
+    "now writing file",
+    "now generating the report",
+)
 
 DEFAULT_CODEX_MODELS: list[dict[str, Any]] = [
     {"id": "codex:gpt-5.4@xhigh", "label": "GPT-5.4 (XHigh)", "family": "gpt", "context_window": 272_000},
@@ -304,6 +339,8 @@ def resolve_codex_security_matrix(
     allow_hub_openrouter: bool = False,
     allow_hub_sandbox: bool = False,
     allow_hub_host: bool = True,
+    allow_hub_docs: bool = False,
+    allow_hub_agents: bool = False,
     workspace_dir: Optional[Path] = None,
     extra_readable_dirs: Optional[list[Path]] = None,
     extra_dirs: Optional[list[Path]] = None,
@@ -403,13 +440,15 @@ def resolve_codex_security_matrix(
         "allow_hub_openrouter": bool(allow_hub_openrouter),
         "allow_hub_sandbox": eff_sandbox,
         "allow_hub_host": eff_host_mcp,
+        "allow_hub_docs": bool(allow_hub_docs),
+        "allow_hub_agents": bool(allow_hub_agents),
         "turn_sandbox_policy": turn_sandbox_policy,
         "extra_readable_roots": extra_readable_roots,
     }
 
 
 TRUSTED_HUB_MCP_SERVERS: frozenset[str] = frozenset(
-    {"hub_sandbox", "hub_openrouter", "hub_files", "hub_host"}
+    {"hub_sandbox", "hub_openrouter", "hub_files", "hub_host", "hub_docs", "hub_agents"}
 )
 _HUB_OPENROUTER_TOOLS: tuple[str, ...] = (
     "openrouter_chat",
@@ -423,6 +462,15 @@ _HUB_SANDBOX_TOOLS: tuple[str, ...] = (
 )
 _HUB_HOST_TOOLS: tuple[str, ...] = (
     "host_service_ctl",
+)
+_HUB_DOCS_TOOLS: tuple[str, ...] = (
+    "export_document",
+)
+_HUB_AGENTS_TOOLS: tuple[str, ...] = (
+    "agent_docs_search",
+    "agent_docs_read",
+    "agent_docs_list_sections",
+    "agent_mcp_call",
 )
 _HUB_FILES_TOOLS: tuple[str, ...] = (
     "read_file",
@@ -450,6 +498,8 @@ def resolve_codex_approval_policy(
     sandbox_mcp_url: str = "",
     files_mcp_url: str = "",
     host_mcp_url: str = "",
+    docs_mcp_url: str = "",
+    agents_mcp_url: str = "",
 ) -> str:
     """Return Codex `approval_policy` / `approvalPolicy`:
     - In `danger-full-access` (or when no MCP servers are attached): `"never"`.
@@ -462,6 +512,8 @@ def resolve_codex_approval_policy(
         or sandbox_mcp_url.strip()
         or files_mcp_url.strip()
         or host_mcp_url.strip()
+        or docs_mcp_url.strip()
+        or agents_mcp_url.strip()
     )
     if sandbox_mode != "danger-full-access" and has_any_mcp:
         return "on-request"
@@ -505,6 +557,8 @@ def render_codex_config_toml(
     sandbox_mcp_url: str = "",
     files_mcp_url: str = "",
     host_mcp_url: str = "",
+    docs_mcp_url: str = "",
+    agents_mcp_url: str = "",
     approval_policy: Optional[str] = None,
 ) -> str:
     """Render strict isolated `config.toml` for Codex CLI.
@@ -519,6 +573,8 @@ def render_codex_config_toml(
             sandbox_mcp_url=sandbox_mcp_url,
             files_mcp_url=files_mcp_url,
             host_mcp_url=host_mcp_url,
+            docs_mcp_url=docs_mcp_url,
+            agents_mcp_url=agents_mcp_url,
         )
     )
     web_search_mode = "live" if network_access else "disabled"
@@ -563,6 +619,22 @@ def render_codex_config_toml(
             tool_names=_HUB_HOST_TOOLS,
             tool_timeout_sec=60,
         )
+    if docs_mcp_url.strip():
+        _append_trusted_mcp_toml_section(
+            lines,
+            server_name="hub_docs",
+            url=docs_mcp_url.strip(),
+            tool_names=_HUB_DOCS_TOOLS,
+            tool_timeout_sec=60,
+        )
+    if agents_mcp_url.strip():
+        _append_trusted_mcp_toml_section(
+            lines,
+            server_name="hub_agents",
+            url=agents_mcp_url.strip(),
+            tool_names=_HUB_AGENTS_TOOLS,
+            tool_timeout_sec=60,
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -576,6 +648,8 @@ def write_codex_config_toml(
     sandbox_mcp_url: str = "",
     files_mcp_url: str = "",
     host_mcp_url: str = "",
+    docs_mcp_url: str = "",
+    agents_mcp_url: str = "",
     approval_policy: Optional[str] = None,
 ) -> Path:
     codex_home.mkdir(parents=True, exist_ok=True)
@@ -588,6 +662,8 @@ def write_codex_config_toml(
         sandbox_mcp_url=sandbox_mcp_url,
         files_mcp_url=files_mcp_url,
         host_mcp_url=host_mcp_url,
+        docs_mcp_url=docs_mcp_url,
+        agents_mcp_url=agents_mcp_url,
         approval_policy=approval_policy,
     )
     tmp_path = codex_home / f".config.toml.{os.getpid()}.{secrets.token_hex(3)}.tmp"
@@ -2187,6 +2263,181 @@ def _extract_token_usage_dict(raw_usage: Any) -> dict[str, int]:
     return res
 
 
+def _merge_codex_usage(
+    accum: dict[str, Any],
+    proc_usage: dict[str, Any],
+) -> dict[str, Any]:
+    """Merge per-subprocess Codex token usage into cumulative turn usage."""
+    if not proc_usage:
+        return dict(accum)
+    if not accum:
+        return dict(proc_usage)
+
+    fresh_in = int(proc_usage.get("input_tokens") or 0)
+    fresh_ctx_in = int(proc_usage.get("context_input_tokens") or 0)
+    fresh_cache = int(proc_usage.get("cache_read_tokens") or 0)
+    fresh_win = int(proc_usage.get("model_context_window") or 0)
+
+    inp = fresh_in if fresh_in > 0 else int(accum.get("input_tokens") or 0)
+    ctx_in = fresh_ctx_in if fresh_ctx_in > 0 else (fresh_in if fresh_in > 0 else int(accum.get("context_input_tokens") or 0))
+    cache_read = fresh_cache if (fresh_in > 0 or fresh_cache > 0) else int(accum.get("cache_read_tokens") or 0)
+    out = int(accum.get("output_tokens") or 0) + int(proc_usage.get("output_tokens") or 0)
+    reas = int(accum.get("thinking_tokens") or 0) + int(proc_usage.get("thinking_tokens") or 0)
+    tot = max(inp + out, int(proc_usage.get("total_tokens") or 0))
+
+    merged: dict[str, Any] = {
+        "input_tokens": inp,
+        "context_input_tokens": ctx_in,
+        "cache_read_tokens": cache_read,
+        "output_tokens": out,
+        "thinking_tokens": reas,
+        "total_tokens": tot,
+    }
+    ctx_win = fresh_win or int(accum.get("model_context_window") or 0)
+    if ctx_win > 0:
+        merged["model_context_window"] = ctx_win
+    return merged
+
+
+def _finalize_codex_usage_payload(
+    accum_usage: dict[str, Any],
+    *,
+    account_id: str,
+    prompt_text: str = "",
+    acc_text: str = "",
+    allow_estimate: bool = False,
+) -> dict[str, Any]:
+    """Attach standard ChatGPT Codex metadata to usage dict (optionally estimating on `done`)."""
+    if accum_usage:
+        out = dict(accum_usage)
+    elif allow_estimate:
+        est_in = max(1, len(prompt_text) // 3)
+        est_out = max(1, len(acc_text) // 3)
+        out = {
+            "input_tokens": est_in,
+            "cache_read_tokens": 0,
+            "output_tokens": est_out,
+            "thinking_tokens": 0,
+            "total_tokens": est_in + est_out,
+            "model_context_window": 272_000,
+        }
+    else:
+        return {}
+    out["provider"] = "chatgpt_codex"
+    out["codex_account_id"] = account_id
+    if "model_context_window" not in out:
+        out["model_context_window"] = 272_000
+    return out
+
+
+def _normalize_codex_status_text(text: str) -> str:
+    clean = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text or "")
+    clean = re.sub(r"[#>*_`~]+", " ", clean)
+    clean = re.sub(r"\s+", " ", clean).strip().lower().replace("ё", "е")
+    return clean
+
+
+def detect_unfinished_codex_turn(
+    text: str,
+    *,
+    last_phase: str = "",
+    got_text_since_last_tool: bool = True,
+    had_tools_in_proc: bool = False,
+    had_any_tools_or_thinking: bool = False,
+) -> tuple[bool, str]:
+    """Detect when a Codex turn stopped prematurely without a complete final report."""
+    raw = (text or "").rstrip()
+    if not raw.strip():
+        if had_any_tools_or_thinking:
+            return (True, "empty_after_work")
+        return (False, "")
+
+    if had_tools_in_proc and not got_text_since_last_tool:
+        return (True, "no_post_tool_report")
+
+    if str(last_phase or "").strip().lower() == "commentary":
+        return (True, "commentary_only")
+
+    if raw.upper().endswith("</TASK_PROFILE>"):
+        return (False, "")
+
+    if raw.count("```") % 2 != 0:
+        return (True, "truncated_syntax")
+
+    core_tail = raw.rstrip("*_`").rstrip()
+    if raw.endswith(_CODEX_TRUNCATED_TAIL_ENDINGS) or core_tail.endswith(_CODEX_TRUNCATED_TAIL_ENDINGS):
+        return (True, "truncated_syntax")
+
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", raw) if p.strip()]
+    last_para = paragraphs[-1] if paragraphs else raw
+    last_para_end = last_para.rstrip("*_`»\"') ").rstrip()
+    if (
+        len(last_para) <= 1200
+        and not last_para_end.endswith("?")
+        and not last_para.rstrip().endswith("```")
+    ):
+        prose_part = last_para.rsplit("```", 1)[-1].strip() if "```" in last_para else last_para
+        para_lines = [ln.strip() for ln in prose_part.splitlines() if ln.strip()]
+        tail_lines = para_lines[-4:]
+        for ln in tail_lines:
+            if _is_interim_wait_status_line(ln):
+                return (True, "promissory_status")
+        norm_tail = _normalize_codex_status_text(" ".join(tail_lines))
+        if norm_tail:
+            sentences = [s.strip() for s in re.split(r"(?<=[.!;])\s+", norm_tail) if s.strip()]
+            recent_block = " ".join(sentences[-2:]) if sentences else norm_tail
+            if any(phrase in recent_block for phrase in _CODEX_PROMISSORY_STATUS_PHRASES):
+                return (True, "promissory_status")
+
+    return (False, "")
+
+
+def _apply_paragraph_break_prefix(existing_text: str, next_chunk: str) -> str:
+    """Attach `next_chunk` after a paragraph break (`\\n\\n`) when continuing an unfinished turn."""
+    if not existing_text or not next_chunk:
+        return next_chunk
+    if existing_text.endswith("\n\n") or next_chunk.startswith("\n\n"):
+        return next_chunk
+    if existing_text.endswith("\n") or next_chunk.startswith("\n"):
+        return "\n" + next_chunk.lstrip(" ")
+    return "\n\n" + next_chunk.lstrip(" ")
+
+
+def _build_codex_unfinished_turn_resume_prompt(
+    accumulated_text: str,
+    *,
+    reason: str = "",
+) -> str:
+    """Build a focused Russian system prompt instructing Codex to finish promised work and return the final report."""
+    reason_notes = {
+        "empty_after_work": "Предыдущий шаг завершился после вызовов инструментов/рассуждений без текстового ответа пользователю.",
+        "no_post_tool_report": "Предыдущий шаг завершился сразу после выполнения инструмента без итогового отчёта пользователю.",
+        "commentary_only": "Предыдущий шаг завершился на промежуточном комментарии (`phase=commentary`) без финального ответа.",
+        "truncated_syntax": "Предыдущий шаг оборвался на незавершённой фразе или незакрытом блоке кода.",
+        "promissory_status": "Предыдущий шаг остановился на промежуточном обещании собрать/оформить отчёт или выполнить проверку.",
+    }
+    reason_line = reason_notes.get(
+        reason,
+        "Предыдущий шаг завершился преждевременно без полного итогового отчёта.",
+    )
+    partial = (accumulated_text or "").rstrip()
+    tail_note = ""
+    if partial:
+        tail = partial[-400:]
+        tail_note = (
+            "\nПользователь уже видит в этой карточке ответа текст, заканчивающийся на:\n"
+            f"«{tail}»\n"
+            "Продолжай ответ сразу со следующего абзаца БЕЗ повтора уже выведенного текста, извинений и вступлений."
+        )
+    return (
+        f"[СИСТЕМНОЕ ПРОДОЛЖЕНИЕ ХОДА: {reason_line} "
+        "НЕМЕДЛЕННО выполни все оставшиеся незавершённые действия — включая реальную запись/экспорт "
+        "обещанного файла отчёта, если он ещё не создан на диске, — и выдай полный итоговый отчёт "
+        "пользователю в этом ходе. Запрещено завершать ход очередным промежуточным комментарием."
+        f"{tail_note}]"
+    )
+
+
 def _read_project_hub_rules(
     proj_dir: Optional[Path],
     *,
@@ -2390,6 +2641,56 @@ async def _build_host_mcp_url(
             return ""
         sv = max(1, int((eff_user or {}).get("session_version") or 1))
         return build_local_host_mcp_url(clean_uid, sv)
+    except Exception:
+        return ""
+
+
+async def _build_docs_mcp_url(
+    user: Optional[dict[str, Any]],
+    *,
+    user_id: str,
+    allow_hub_docs: bool,
+    chat_id: str,
+) -> str:
+    if not allow_hub_docs:
+        return ""
+    clean_uid = (user_id or str((user or {}).get("id") or "")).strip()
+    clean_cid = (chat_id or "").strip()
+    if not clean_uid or not clean_cid:
+        return ""
+    try:
+        from .doc_generator import build_local_docs_mcp_url
+
+        eff_user = user
+        if eff_user is None or eff_user.get("session_version") is None:
+            eff_user = await database.get_user_by_id(clean_uid) or eff_user or {}
+        sv = max(1, int((eff_user or {}).get("session_version") or 1))
+        return build_local_docs_mcp_url(clean_uid, sv, clean_cid)
+    except Exception:
+        return ""
+
+
+async def _build_agents_mcp_url(
+    user: Optional[dict[str, Any]],
+    *,
+    user_id: str,
+    allow_hub_agents: bool,
+    chat_id: str,
+) -> str:
+    if not allow_hub_agents:
+        return ""
+    clean_uid = (user_id or str((user or {}).get("id") or "")).strip()
+    clean_cid = (chat_id or "").strip()
+    if not clean_uid or not clean_cid:
+        return ""
+    try:
+        from .agents_service import build_local_agents_mcp_url
+
+        eff_user = user
+        if eff_user is None or eff_user.get("session_version") is None:
+            eff_user = await database.get_user_by_id(clean_uid) or eff_user or {}
+        sv = max(1, int((eff_user or {}).get("session_version") or 1))
+        return build_local_agents_mcp_url(clean_uid, sv, clean_cid)
     except Exception:
         return ""
 
@@ -2678,6 +2979,7 @@ async def stream_codex_turn(
     is_continue_turn: bool = False,
     preferred_codex_account_id: str = "",
     disable_default_guardrails: bool = False,
+    active_agents: Optional[list[dict[str, Any]]] = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Execute a turn via OpenAI `codex app-server` (JSON-RPC 2.0 over stdio) and yield Hub stream events."""
     normalized_initial_tools = normalize_interrupted_tool_calls(initial_tool_calls)
@@ -2822,6 +3124,8 @@ async def stream_codex_turn(
         and not force_no_host_shell
     )
     sbx_net = str((user or {}).get("sandbox_network") or "internet").strip().lower()
+    allow_hub_docs = bool(not live_voice)
+    allow_hub_agents = bool(active_agents and not live_voice)
     sec = resolve_codex_security_matrix(
         kind=kind,
         access_mode=effective_access_mode,
@@ -2830,6 +3134,8 @@ async def stream_codex_turn(
         allow_hub_openrouter=allow_hub_openrouter,
         allow_hub_sandbox=allow_hub_sandbox,
         allow_hub_host=allow_hub_host,
+        allow_hub_docs=allow_hub_docs,
+        allow_hub_agents=allow_hub_agents,
         workspace_dir=workspace_dir,
         extra_readable_dirs=turn_upload_dirs or None,
         extra_dirs=validated_extra_dirs or None,
@@ -2852,12 +3158,26 @@ async def stream_codex_turn(
         user_id=user_id,
         allow_hub_host=bool(sec.get("allow_hub_host", False)),
     )
+    docs_mcp_url = await _build_docs_mcp_url(
+        user,
+        user_id=user_id,
+        allow_hub_docs=bool(sec.get("allow_hub_docs", False)),
+        chat_id=chat_id,
+    )
+    agents_mcp_url = await _build_agents_mcp_url(
+        user,
+        user_id=user_id,
+        allow_hub_agents=bool(sec.get("allow_hub_agents", False)),
+        chat_id=chat_id,
+    )
     eff_approval_policy = resolve_codex_approval_policy(
         sandbox_mode=str(sec["sandbox_mode"]),
         openrouter_mcp_url=or_mcp_url,
         sandbox_mcp_url=sbx_mcp_url,
         files_mcp_url=files_mcp_url,
         host_mcp_url=host_mcp_url,
+        docs_mcp_url=docs_mcp_url,
+        agents_mcp_url=agents_mcp_url,
     )
     trusted_turn_mcps: set[str] = set()
     if files_mcp_url:
@@ -2868,6 +3188,10 @@ async def stream_codex_turn(
         trusted_turn_mcps.add("hub_sandbox")
     if host_mcp_url:
         trusted_turn_mcps.add("hub_host")
+    if docs_mcp_url:
+        trusted_turn_mcps.add("hub_docs")
+    if agents_mcp_url:
+        trusted_turn_mcps.add("hub_agents")
 
     dev_parts: list[str] = []
     if kind == "project":
@@ -2897,6 +3221,16 @@ async def stream_codex_turn(
             "Долгоживущие фоновые сервисы Windows-хоста (Telegram/Discord-боты, `uvicorn`/FastAPI, Flask, Vite, `http.server`, воркеры) "
             "НЕ запускай напрямую блокирующим shell-вызовом — управляй ими через MCP-сервер `hub_host` (`host_service_ctl` с `action='start'|'restart'|'status'|'logs'|'stop'`)."
         )
+    if docs_mcp_url:
+        from .doc_generator import DOCS_EXPORT_PROMPT_NOTE
+
+        dev_parts.append(DOCS_EXPORT_PROMPT_NOTE)
+    if agents_mcp_url and active_agents:
+        from .agents_service import build_active_agents_prompt_block
+
+        agents_block = build_active_agents_prompt_block(active_agents)
+        if agents_block:
+            dev_parts.append(agents_block)
     if sec["allow_hub_sandbox"]:
         dev_parts.append(
             "Хостовый терминал ПК (`shell` / `exec_command`) отключён политикой безопасности. "
@@ -2925,6 +3259,13 @@ async def stream_codex_turn(
                 "для чтения файлов, вложений диалога, обзора папок и поиска по коду используй инструменты MCP-сервера "
                 "`hub_files` (`read_file`, `list_dir`, `find_by_name`, `grep_search`). Запись и модификация файлов отключены."
             )
+    if not live_voice:
+        dev_parts.append(
+            "Дисциплина завершения хода: ЗАПРЕЩЕНО завершать ход на промежуточном комментарии или обещании "
+            "(«Собираю результаты в отчёт…», «Сейчас оформляю файл…», «Осталось записать…») либо сразу после "
+            "вызова инструмента без итогового ответа. Все обещанные файлы/документы должны быть реально созданы "
+            "на диске, а полный итоговый отчёт — выведен пользователю в рамках текущего хода."
+        )
     developer_instructions = "\n\n".join(dev_parts)
 
     run_state = ACTIVE_RUNS.get(chat_id)
@@ -2951,6 +3292,11 @@ async def stream_codex_turn(
     run_state.host_allowed = bool(sec.get("allow_hub_host", False) and host_mcp_url)
     run_state.extra_dirs = list(validated_extra_dirs)
     run_state.sandbox_network = sbx_net
+    run_state.active_agent_ids = [
+        str(a["id"]).strip()
+        for a in (active_agents or [])
+        if isinstance(a, dict) and str(a.get("id") or "").strip()
+    ]
     run_state.model = str(model or "")
     run_state.engine = "codex"
 
@@ -2978,6 +3324,7 @@ async def stream_codex_turn(
     run_state.accumulated_thinking = initial_thinking or ""
     run_state.tool_calls = [tool_by_step[k] for k in sorted(tool_by_step.keys())]
     step_counter = (max(tool_by_step.keys()) + 1) if tool_by_step else 0
+    has_assistant_progress = bool((initial_content or "").strip() or normalized_initial_tools)
 
     def _build_turn_prompt(*, is_fresh_thread: bool) -> str:
         pulse_block = ""
@@ -2994,7 +3341,11 @@ async def stream_codex_turn(
         aug_prompt = _augment_prompt_for_mode(
             kind=kind,
             prompt=prompt,
-            attachments=[] if (is_continue_turn and not is_fresh_thread) else attachments,
+            attachments=(
+                []
+                if (is_continue_turn and not is_fresh_thread and has_assistant_progress)
+                else attachments
+            ),
             is_first_turn=is_fresh_thread,
             access_mode=effective_access_mode,
             inline_hub_rules="",  # Rules already synced into `<CODEX_HOME>/AGENTS.md`
@@ -3028,20 +3379,44 @@ async def stream_codex_turn(
         return aug_prompt
 
     tried_accounts: set[str] = {current_account_id}
-    auto_continue_attempts = 0
+    consecutive_auto_continues = 0
+    total_auto_continues = 0
+    unfinished_turn_resumes = 0
     capacity_retry_attempts = 0
     item_step_map: dict[str, int] = {}
     override_prompt_for_retry: Optional[str] = None
+    force_paragraph_break_on_next_text = False
+    prev_unfinished_reason = ""
+    accum_codex_usage: dict[str, Any] = {}
+
+    def _build_cancel_event() -> dict[str, Any]:
+        return {
+            "type": "cancelled",
+            "content": run_state.accumulated_text,
+            "thinking": run_state.accumulated_thinking,
+            "tool_calls": run_state.tool_calls,
+            "usage": _finalize_codex_usage_payload(
+                accum_codex_usage, account_id=current_account_id
+            ),
+            "codex_thread_id": active_thread_id,
+            "codex_account_id": current_account_id,
+        }
+
+    def _mark_active_tools_interrupted() -> list[dict[str, Any]]:
+        transitioned: list[dict[str, Any]] = []
+        for k_idx in sorted(tool_by_step.keys()):
+            if tool_by_step[k_idx].get("state") == "ACTIVE":
+                updated_tc = {**tool_by_step[k_idx], "state": "INTERRUPTED"}
+                tool_by_step[k_idx] = updated_tc
+                transitioned.append(updated_tc)
+        if transitioned:
+            run_state.tool_calls = [tool_by_step[k] for k in sorted(tool_by_step.keys())]
+        return transitioned
 
     try:
         while True:
             if run_state.cancelled:
-                yield {
-                    "type": "cancelled",
-                    "content": run_state.accumulated_text,
-                    "thinking": run_state.accumulated_thinking,
-                    "tool_calls": run_state.tool_calls,
-                }
+                yield _build_cancel_event()
                 return
 
             secret_acc = await database.get_user_chatgpt_account_secret(user_id, current_account_id)
@@ -3052,6 +3427,11 @@ async def stream_codex_turn(
                     "content": run_state.accumulated_text,
                     "thinking": run_state.accumulated_thinking,
                     "tool_calls": run_state.tool_calls,
+                    "usage": _finalize_codex_usage_payload(
+                        accum_codex_usage, account_id=current_account_id
+                    ),
+                    "codex_thread_id": active_thread_id,
+                    "codex_account_id": current_account_id,
                 }
                 return
 
@@ -3071,6 +3451,8 @@ async def stream_codex_turn(
                     sandbox_mcp_url=sbx_mcp_url,
                     files_mcp_url=files_mcp_url,
                     host_mcp_url=host_mcp_url,
+                    docs_mcp_url=docs_mcp_url,
+                    agents_mcp_url=agents_mcp_url,
                     approval_policy=eff_approval_policy,
                 )
                 # Ensure personal rules file is also directly inside `<CODEX_HOME>/AGENTS.md`
@@ -3095,6 +3477,11 @@ async def stream_codex_turn(
                     "content": run_state.accumulated_text,
                     "thinking": run_state.accumulated_thinking,
                     "tool_calls": run_state.tool_calls,
+                    "usage": _finalize_codex_usage_payload(
+                        accum_codex_usage, account_id=current_account_id
+                    ),
+                    "codex_thread_id": active_thread_id,
+                    "codex_account_id": current_account_id,
                 }
                 return
 
@@ -3132,6 +3519,11 @@ async def stream_codex_turn(
             got_any_text_in_proc = False
             text_seen_this_attempt = False
             got_text_since_last_tool = False
+            got_thinking_in_proc = False
+            had_tools_in_proc = False
+            completed_tools_in_proc = 0
+            last_agent_msg_phase = ""
+            last_agent_msg_phase_item_id = ""
             streamed_agent_msg_ids: set[str] = set()
             active_agent_msg_id = ""
             turn_completed = False
@@ -3139,8 +3531,7 @@ async def stream_codex_turn(
             turn_error_msg: Optional[str] = None
             turn_error_code = ""
             watchdog_network_idle = False
-            watchdog_post_text_idle = False
-            final_usage: dict[str, Any] = {}
+            proc_usage: dict[str, Any] = {}
             live_quotas_pushed: Optional[dict[str, Any]] = None
             resume_fallback_triggered = False
 
@@ -3179,7 +3570,7 @@ async def stream_codex_turn(
                     []
                     if (
                         override_prompt_for_retry is not None
-                        or (is_continue_turn and not is_fresh_thread)
+                        or (is_continue_turn and not is_fresh_thread and has_assistant_progress)
                     )
                     else attachments,
                 )
@@ -3238,28 +3629,18 @@ async def stream_codex_turn(
                     )
                     if has_active_tool_now:
                         read_timeout = STREAM_ACTIVE_TOOL_TIMEOUT_SEC
-                        post_text_idle_candidate = False
-                    elif (
-                        got_any_text_in_proc
-                        and got_text_since_last_tool
-                        and looks_like_completed_response(run_state.accumulated_text)
-                    ):
-                        read_timeout = STREAM_POST_TEXT_IDLE_TIMEOUT_SEC
-                        post_text_idle_candidate = True
+                    elif reasoning_effort in ("high", "xhigh"):
+                        read_timeout = CODEX_HIGH_REASONING_IDLE_TIMEOUT_SEC
                     else:
-                        read_timeout = STREAM_NETWORK_IDLE_TIMEOUT_SEC
-                        post_text_idle_candidate = False
+                        read_timeout = CODEX_STANDARD_IDLE_TIMEOUT_SEC
 
                     try:
                         raw_line = await asyncio.wait_for(
                             proc.stdout.readline(), timeout=read_timeout
                         )
                     except asyncio.TimeoutError:
-                        if post_text_idle_candidate:
-                            watchdog_post_text_idle = True
-                        else:
-                            watchdog_network_idle = True
-                            turn_error_msg = "stream idle watchdog timeout"
+                        watchdog_network_idle = True
+                        turn_error_msg = "stream idle watchdog timeout"
                         break
 
                     if not raw_line:
@@ -3399,6 +3780,7 @@ async def stream_codex_turn(
                     elif method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
                         r_delta = str(params.get("delta") or "")
                         if r_delta:
+                            got_thinking_in_proc = True
                             if not run_state.thinking_active and not got_any_text_in_proc:
                                 run_state.thinking_active = True
                                 run_state.seq += 1
@@ -3421,6 +3803,12 @@ async def stream_codex_turn(
                                 known_file_changes[item_id] = fc_paths
 
                         if itype == "agentMessage":
+                            msg_phase = str(item_obj.get("phase") or "").strip().lower()
+                            if item_id != last_agent_msg_phase_item_id:
+                                last_agent_msg_phase_item_id = item_id
+                                last_agent_msg_phase = msg_phase
+                            elif msg_phase:
+                                last_agent_msg_phase = msg_phase
                             if method == "item/completed":
                                 full_msg_txt = str(item_obj.get("text") or "")
                                 if full_msg_txt and item_id not in streamed_agent_msg_ids and (
@@ -3432,7 +3820,14 @@ async def stream_codex_turn(
                                         run_state.thinking_active = False
                                         run_state.seq += 1
                                         yield {"type": "thinking_status", "active": False, "seq": run_state.seq}
-                                    if not text_seen_this_attempt:
+                                    if force_paragraph_break_on_next_text or (
+                                        had_tools_in_proc and not got_text_since_last_tool
+                                    ):
+                                        full_msg_txt = _apply_paragraph_break_prefix(
+                                            run_state.accumulated_text, full_msg_txt
+                                        )
+                                        force_paragraph_break_on_next_text = False
+                                    elif not text_seen_this_attempt:
                                         full_msg_txt = (
                                             compute_resume_stitch_prefix(run_state.accumulated_text, full_msg_txt)
                                             + full_msg_txt
@@ -3459,6 +3854,7 @@ async def stream_codex_turn(
                             continue
 
                         if itype == "reasoning":
+                            got_thinking_in_proc = True
                             if method == "item/completed" and not run_state.accumulated_thinking:
                                 summary_arr = item_obj.get("summary")
                                 if isinstance(summary_arr, list) and summary_arr:
@@ -3483,7 +3879,12 @@ async def stream_codex_turn(
                         )
                         if norm_list:
                             got_text_since_last_tool = False
+                            last_agent_msg_phase = ""
+                            last_agent_msg_phase_item_id = ""
+                            had_tools_in_proc = True
                             for entry in norm_list:
+                                if method in ("item/completed", "item/updated") or entry.get("state") in ("DONE", "ERROR", "FAILED"):
+                                    completed_tools_in_proc += 1
                                 s_idx = int(entry["step_index"])
                                 tool_by_step[s_idx] = entry
                                 run_state.tool_calls = [
@@ -3509,11 +3910,21 @@ async def stream_codex_turn(
                             new_msg_item = bool(
                                 delta_item_id and active_agent_msg_id and delta_item_id != active_agent_msg_id
                             )
+                            if delta_item_id and delta_item_id != last_agent_msg_phase_item_id:
+                                last_agent_msg_phase_item_id = delta_item_id
+                                last_agent_msg_phase = ""
                             if run_state.thinking_active:
                                 run_state.thinking_active = False
                                 run_state.seq += 1
                                 yield {"type": "thinking_status", "active": False, "seq": run_state.seq}
-                            if not text_seen_this_attempt:
+                            if force_paragraph_break_on_next_text or (
+                                had_tools_in_proc and not got_text_since_last_tool
+                            ):
+                                tdelta = _apply_paragraph_break_prefix(
+                                    run_state.accumulated_text, tdelta
+                                )
+                                force_paragraph_break_on_next_text = False
+                            elif not text_seen_this_attempt:
                                 tdelta = compute_resume_stitch_prefix(run_state.accumulated_text, tdelta) + tdelta
                             elif (not got_text_since_last_tool or new_msg_item) and (
                                 run_state.accumulated_text
@@ -3539,7 +3950,7 @@ async def stream_codex_turn(
                     elif method in ("thread/tokenUsage/updated", "turn/tokenUsage/updated"):
                         parsed_u = _extract_token_usage_dict(params)
                         if parsed_u:
-                            final_usage = parsed_u
+                            proc_usage = parsed_u
 
                     elif method == "account/rateLimits/updated":
                         parsed_rl = parse_codex_rate_limits_payload(params)
@@ -3585,7 +3996,7 @@ async def stream_codex_turn(
                     )
 
                 stderr_text = ""
-                if not turn_completed and not run_state.cancelled and not watchdog_network_idle and not watchdog_post_text_idle:
+                if not turn_completed and not run_state.cancelled and not watchdog_network_idle:
                     try:
                         sb = await asyncio.wait_for(proc.stderr.read(), timeout=1.5)
                         stderr_text = sb.decode("utf-8", errors="replace").strip()
@@ -3596,12 +4007,11 @@ async def stream_codex_turn(
                 await _sync_back_refreshed_auth_json(user_id, current_account_id, acc_dir, raw_auth)
                 if live_quotas_pushed:
                     turn_failed_in_proc = bool(
-                        turn_status == "failed"
-                        or (not turn_completed and not watchdog_post_text_idle)
+                        turn_status in ("failed", "incomplete")
+                        or (turn_status in _NON_USER_INTERRUPTED_TURN_STATUSES and not run_state.cancelled)
+                        or not turn_completed
                         or turn_error_msg
                     )
-                    if watchdog_post_text_idle and run_state.accumulated_text.strip():
-                        turn_failed_in_proc = False
                     try:
                         await database.update_user_chatgpt_account_cache(
                             user_id,
@@ -3613,24 +4023,26 @@ async def stream_codex_turn(
                     except Exception:
                         pass
 
-            if run_state.cancelled or turn_status == "interrupted":
-                yield {
-                    "type": "cancelled",
-                    "content": run_state.accumulated_text,
-                    "thinking": run_state.accumulated_thinking,
-                    "tool_calls": run_state.tool_calls,
-                }
+            if proc_usage:
+                accum_codex_usage = _merge_codex_usage(accum_codex_usage, proc_usage)
+
+            if run_state.cancelled:
+                yield _build_cancel_event()
                 return
 
+            is_non_user_interrupted = bool(
+                turn_completed and turn_status in _NON_USER_INTERRUPTED_TURN_STATUSES
+            )
+            is_incomplete_step = bool(
+                turn_completed and (turn_status == "incomplete" or is_non_user_interrupted)
+            )
             err_combined = f"{turn_error_msg or ''} {stderr_text}".strip()
             has_failed = bool(
                 turn_status == "failed"
-                or (not turn_completed and not watchdog_post_text_idle)
+                or is_incomplete_step
+                or not turn_completed
                 or turn_error_msg
             )
-
-            if watchdog_post_text_idle and run_state.accumulated_text.strip():
-                has_failed = False
 
             is_quota_err = bool(
                 has_failed and _is_chatgpt_quota_exhausted_error(err_combined, turn_error_code)
@@ -3670,6 +4082,8 @@ async def stream_codex_turn(
                     current_account_id = next_id
                     active_thread_id = ""
                     override_prompt_for_retry = None
+                    force_paragraph_break_on_next_text = False
+                    prev_unfinished_reason = ""
                     yield {"type": "codex_session", "thread_id": "", "codex_thread_id": "",
                            "account_id": current_account_id, "codex_account_id": current_account_id,
                            "reset_session": True}
@@ -3682,11 +4096,20 @@ async def stream_codex_turn(
                     }
                     continue
 
-            # Transient capacity / network stream interruption Auto-Continue
+            # Transient capacity / network stream / incomplete step adaptive Auto-Continue
             is_cap = is_transient_capacity_error(err_combined)
-            is_trans = watchdog_network_idle or is_transient_stream_error(err_combined)
+            is_trans = (
+                watchdog_network_idle
+                or is_incomplete_step
+                or is_transient_stream_error(err_combined)
+            )
             if has_failed and not is_quota_err and (is_cap or is_trans):
-                if not run_state.accumulated_text.strip() and capacity_retry_attempts < 2:
+                has_turn_progress_so_far = bool(
+                    run_state.accumulated_text.strip()
+                    or len(run_state.tool_calls) > len(normalized_initial_tools)
+                    or run_state.accumulated_thinking.strip()
+                )
+                if not has_turn_progress_so_far and not is_incomplete_step and capacity_retry_attempts < 2:
                     backoff = (
                         CAPACITY_RETRY_BACKOFF_SECS[0]
                         if capacity_retry_attempts == 0
@@ -3694,43 +4117,82 @@ async def stream_codex_turn(
                     )
                     capacity_retry_attempts += 1
                     if not await _sleep_unless_cancelled(backoff, run_state):
-                        yield {
-                            "type": "cancelled",
-                            "content": run_state.accumulated_text,
-                            "thinking": run_state.accumulated_thinking,
-                            "tool_calls": run_state.tool_calls,
-                        }
+                        yield _build_cancel_event()
                         return
                     continue
 
-                if active_thread_id and auto_continue_attempts < 2:
-                    auto_continue_attempts += 1
-                    for k_idx in sorted(tool_by_step.keys()):
-                        if tool_by_step[k_idx].get("state") == "ACTIVE":
-                            tool_by_step[k_idx] = {**tool_by_step[k_idx], "state": "INTERRUPTED"}
-                    run_state.tool_calls = [tool_by_step[k] for k in sorted(tool_by_step.keys())]
-                    if not await _sleep_unless_cancelled(AUTO_CONTINUE_PAUSE_SEC, run_state):
+                had_progress_in_proc = completed_tools_in_proc > 0 or got_any_text_in_proc
+                next_consecutive = 0 if had_progress_in_proc else (consecutive_auto_continues + 1)
+                next_total = total_auto_continues + 1
+                if (
+                    active_thread_id
+                    and next_consecutive <= MAX_CODEX_CONSECUTIVE_AUTO_CONTINUES
+                    and next_total <= MAX_CODEX_TOTAL_AUTO_CONTINUES
+                ):
+                    consecutive_auto_continues = next_consecutive
+                    total_auto_continues = next_total
+                    for step_obj in _mark_active_tools_interrupted():
+                        run_state.seq += 1
                         yield {
-                            "type": "cancelled",
-                            "content": run_state.accumulated_text,
-                            "thinking": run_state.accumulated_thinking,
-                            "tool_calls": run_state.tool_calls,
+                            "type": "tool_step",
+                            "step": step_obj,
+                            "tool_calls": list(run_state.tool_calls),
+                            "seq": run_state.seq,
                         }
+                    if not await _sleep_unless_cancelled(AUTO_CONTINUE_PAUSE_SEC, run_state):
+                        yield _build_cancel_event()
                         return
                     tail = run_state.accumulated_text.strip()[-180:]
-                    override_prompt_for_retry = (
-                        "The upstream network stream timed out mid-turn. Continue the task from where it stopped "
-                        "without repeating completed tool steps."
-                        + (
-                            f" Note: the user already sees text ending with: «...{tail}...» — continue seamlessly right after that point."
-                            if tail
-                            else ""
+                    if turn_status == "incomplete":
+                        base_resume_msg = (
+                            "The previous step ended with status 'incomplete' (step output limit reached). "
+                            "Continue the task seamlessly from where it stopped without repeating completed tool steps."
                         )
+                    elif is_non_user_interrupted:
+                        base_resume_msg = (
+                            f"The previous step was interrupted upstream (status '{turn_status}'). "
+                            "Continue the task seamlessly from where it stopped without repeating completed tool steps."
+                        )
+                    else:
+                        base_resume_msg = (
+                            "The upstream network stream timed out mid-turn. Continue the task from where it stopped "
+                            "without repeating completed tool steps."
+                        )
+                    override_prompt_for_retry = base_resume_msg + (
+                        f" Note: the user already sees text ending with: «...{tail}...» — continue seamlessly right after that point."
+                        if tail
+                        else ""
                     )
+                    if detect_unfinished_codex_turn(run_state.accumulated_text)[1] == "promissory_status":
+                        force_paragraph_break_on_next_text = True
                     continue
 
             if has_failed:
-                clean_err = (turn_error_msg or stderr_text or "Ошибка выполнения запроса в Codex CLI").strip()
+                for step_obj in _mark_active_tools_interrupted():
+                    run_state.seq += 1
+                    yield {
+                        "type": "tool_step",
+                        "step": step_obj,
+                        "tool_calls": list(run_state.tool_calls),
+                        "seq": run_state.seq,
+                    }
+                if turn_status == "incomplete" and not turn_error_msg and not stderr_text:
+                    clean_err = (
+                        "Ход ChatGPT оборвался на незавершённом шаге (статус incomplete). "
+                        "Нажмите «Продолжить», чтобы завершить ответ с сохранённого места."
+                    )
+                elif is_non_user_interrupted and not turn_error_msg and not stderr_text:
+                    clean_err = (
+                        f"Ход ChatGPT был прерван на стороне сервера (статус {turn_status}). "
+                        "Нажмите «Продолжить», чтобы завершить ответ с сохранённого места."
+                    )
+                elif watchdog_network_idle:
+                    clean_err = (
+                        "Поток ответа ChatGPT превысил таймаут ожидания (stream idle watchdog timeout). "
+                        "Нажмите «Продолжить», чтобы завершить ответ с сохранённого места."
+                    )
+                else:
+                    clean_err = (turn_error_msg or stderr_text or "Ошибка выполнения запроса в Codex CLI").strip()
                 if not is_quota_err:
                     await database.update_user_chatgpt_account_cache(
                         user_id, current_account_id, last_error=clean_err[:300]
@@ -3741,11 +4203,91 @@ async def stream_codex_turn(
                     "content": run_state.accumulated_text,
                     "thinking": run_state.accumulated_thinking,
                     "tool_calls": run_state.tool_calls,
+                    "usage": _finalize_codex_usage_payload(
+                        accum_codex_usage, account_id=current_account_id
+                    ),
+                    "codex_thread_id": active_thread_id,
+                    "codex_account_id": current_account_id,
                 }
                 if is_quota_err:
                     err_evt["quota_exhausted"] = True
                 yield err_evt
                 return
+
+            # Guard against premature `turn/completed` on commentary / promissory text / missing post-tool report
+            had_any_tools_or_thinking = bool(
+                had_tools_in_proc
+                or len(run_state.tool_calls) > len(normalized_initial_tools)
+                or got_thinking_in_proc
+                or bool(run_state.accumulated_thinking.strip())
+            )
+            is_unfinished, unfinished_reason = detect_unfinished_codex_turn(
+                run_state.accumulated_text,
+                last_phase=last_agent_msg_phase,
+                got_text_since_last_tool=got_text_since_last_tool,
+                had_tools_in_proc=had_tools_in_proc,
+                had_any_tools_or_thinking=had_any_tools_or_thinking,
+            )
+            if (
+                not is_unfinished
+                and prev_unfinished_reason
+                and not got_any_text_in_proc
+                and not had_tools_in_proc
+            ):
+                is_unfinished = True
+                unfinished_reason = prev_unfinished_reason
+
+            if is_unfinished:
+                if (
+                    active_thread_id
+                    and unfinished_turn_resumes < MAX_CODEX_UNFINISHED_TURN_RESUMES
+                    and total_auto_continues < MAX_CODEX_TOTAL_AUTO_CONTINUES
+                ):
+                    unfinished_turn_resumes += 1
+                    total_auto_continues += 1
+                    prev_unfinished_reason = unfinished_reason
+                    if not await _sleep_unless_cancelled(AUTO_CONTINUE_PAUSE_SEC, run_state):
+                        yield _build_cancel_event()
+                        return
+                    override_prompt_for_retry = _build_codex_unfinished_turn_resume_prompt(
+                        run_state.accumulated_text,
+                        reason=unfinished_reason,
+                    )
+                    force_paragraph_break_on_next_text = True
+                    continue
+
+                allow_silent_file_write_done = bool(
+                    unfinished_reason == "empty_after_work"
+                    and _has_real_file_write_tools(run_state.tool_calls)
+                )
+                if not allow_silent_file_write_done:
+                    for step_obj in _mark_active_tools_interrupted():
+                        run_state.seq += 1
+                        yield {
+                            "type": "tool_step",
+                            "step": step_obj,
+                            "tool_calls": list(run_state.tool_calls),
+                            "seq": run_state.seq,
+                        }
+                    unfinished_err_msg = (
+                        "Ход ChatGPT остановился на промежуточном шаге без итогового отчёта. "
+                        "Нажмите «Продолжить», чтобы завершить запись отчёта с сохранённого места."
+                    )
+                    yield {
+                        "type": "error",
+                        "error": unfinished_err_msg,
+                        "content": run_state.accumulated_text,
+                        "thinking": run_state.accumulated_thinking,
+                        "tool_calls": run_state.tool_calls,
+                        "usage": _finalize_codex_usage_payload(
+                            accum_codex_usage, account_id=current_account_id
+                        ),
+                        "codex_thread_id": active_thread_id,
+                        "codex_account_id": current_account_id,
+                    }
+                    return
+            else:
+                prev_unfinished_reason = ""
 
             # Turn succeeded! Clear any stale last_error if we didn't already update quotas
             if not live_quotas_pushed and secret_acc.get("last_error"):
@@ -3753,21 +4295,13 @@ async def stream_codex_turn(
                     user_id, current_account_id, last_error=""
                 )
 
-            if not final_usage:
-                est_in = max(1, len(prompt) // 3)
-                est_out = max(1, len(run_state.accumulated_text) // 3)
-                final_usage = {
-                    "input_tokens": est_in,
-                    "cache_read_tokens": 0,
-                    "output_tokens": est_out,
-                    "thinking_tokens": 0,
-                    "total_tokens": est_in + est_out,
-                    "model_context_window": 272_000,
-                }
-            final_usage["provider"] = "chatgpt_codex"
-            final_usage["codex_account_id"] = current_account_id
-            if "model_context_window" not in final_usage:
-                final_usage["model_context_window"] = 272_000
+            final_usage = _finalize_codex_usage_payload(
+                accum_codex_usage,
+                account_id=current_account_id,
+                prompt_text=prompt,
+                acc_text=run_state.accumulated_text,
+                allow_estimate=True,
+            )
 
             yield {
                 "type": "done",

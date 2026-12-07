@@ -405,7 +405,7 @@ class ReleaseV105ForwardAndMentionScopesTests(unittest.IsolatedAsyncioTestCase):
             owner_id=alice["id"],
         )
 
-        # 1) _sanitize_referenced_chat_specs: backward compat + dedup + scope normalization + cap 3
+        # 1) _sanitize_referenced_chat_specs: backward compat + dedup + scope normalization + cap MAX_REFERENCED_CHATS (12)
         specs = self.main_mod._sanitize_referenced_chat_specs(
             [
                 {"id": "c1", "scope": "LAST"},
@@ -421,8 +421,16 @@ class ReleaseV105ForwardAndMentionScopesTests(unittest.IsolatedAsyncioTestCase):
                 {"id": "c1", "scope": "last"},
                 {"id": "c2", "scope": "full"},
                 {"id": "c3", "scope": "full"},
+                {"id": "c4", "scope": "full"},
+                {"id": "c5", "scope": "full"},
             ],
         )
+        specs_capped = self.main_mod._sanitize_referenced_chat_specs(
+            [{"id": f"m{i}", "scope": "last" if i % 2 else "full"} for i in range(1, 16)],
+        )
+        self.assertEqual(len(specs_capped), self.main_mod.MAX_REFERENCED_CHATS)
+        self.assertEqual(self.main_mod.MAX_REFERENCED_CHATS, 12)
+        self.assertEqual([x["id"] for x in specs_capped], [f"m{i}" for i in range(1, 13)])
 
         # 2) Regular chat RBAC & contour isolation:
         #    - allows alice_chat_2
